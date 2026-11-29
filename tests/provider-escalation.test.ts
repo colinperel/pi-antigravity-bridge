@@ -605,3 +605,62 @@ test("bridge images: engine gate forwards pixels on acp", async () => {
 		{ type: "text", text: "Read image file [image/png]" },
 	]);
 });
+
+test("escalation: all escalated waits forbid speculative work between polls", () => {
+	for (const tool of ["ask_user_question", "ask_user", "git_commit", "git_issue_create", "AskClaude", "bash"]) {
+		const ack = formatEscalatedAck({ escalated: true, callId: "q-1", name: tool });
+		assert.equal(ack.isError, false);
+		const ackText = ack.content[0].text ?? "";
+		assert.match(ackText, /Do NOT read files, search the web, or do other work between polls/);
+		assert.doesNotMatch(ackText, /you may do other work between polls/);
+		assert.match(ackText, /Do NOT end your turn/);
+
+		const running = formatPollAnswer("q-1", { state: "running", name: tool });
+		assert.equal(running.isError, false);
+		assert.match(running.content[0].text ?? "", /without doing other work/);
+		assert.doesNotMatch(running.content[0].text ?? "", /Poll again later/);
+	}
+});
+
+test("escalation: pollWait resolves immediately on settle, clear, abort, or timeout", async () => {
+	const reg = new EscalationRegistry();
+	// Unknown or already-settled calls resolve immediately.
+	assert.equal(await reg.pollWait("missing", 5_000), undefined);
+
+	// Wakes immediately when settleDone fires (and wakes multiple waiters).
+	reg.escalate("c-done", "ask_user_question");
+	const w1 = reg.pollWait("c-done", 5_000);
+	const w2 = reg.pollWait("c-done", 5_000);
+	setTimeout(() => reg.settleDone("c-done", "Option A", false), 15);
+	const [r1, r2] = await Promise.all([w1, w2]);
+	assert.equal(r1?.state, "done");
+	assert.equal(r1?.text, "Option A");
+	assert.equal(r2?.text, "Option A");
+	// Poll stays pure: delivered is not set by pollWait.
+	assert.equal(r1?.delivered, undefined);
+
+	// Wakes immediately on settleFailed.
+	reg.escalate("c-fail", "ask_user_question");
+	const wf = reg.pollWait("c-fail", 5_000);
+	setTimeout(() => reg.settleFailed("c-fail", "cancelled"), 15);
+	const rf = await wf;
+	assert.equal(rf?.state, "failed");
+	assert.equal(rf?.reason, "cancelled");
+
+	// Wakes immediately on abort signal while still running.
+	reg.escalate("c-abort", "ask_user_question");
+	const ac = new AbortController();
+	const wa = reg.pollWait("c-abort", 5_000, ac.signal);
+	setTimeout(() => ac.abort(), 15);
+	const ra = await wa;
+	assert.equal(ra?.state, "running");
+
+	// Timeout returns current running view cleanly.
+	const rt = await reg.pollWait("c-abort", 20);
+	assert.equal(rt?.state, "running");
+
+	// clear() (e.g. discardForCompaction) wakes pending waiters with undefined.
+	const wc = reg.pollWait("c-abort", 5_000);
+	setTimeout(() => reg.clear(), 15);
+	assert.equal(await wc, undefined);
+});

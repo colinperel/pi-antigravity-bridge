@@ -706,6 +706,10 @@ export interface NativeDisplayEvent {
 	callId?: string;
 	path?: string;
 	command?: string;
+	cwd?: string;
+	query?: string;
+	startLine?: number;
+	endLine?: number;
 	output?: string;
 	diff?: string;
 }
@@ -808,6 +812,11 @@ export interface BridgeEscalation {
 
 export const POLL_TOOL_NAME = "bridge_poll_result";
 
+/** Maximum long-poll wait for bridge_poll_result before answering STILL RUNNING.
+ *  Well below agy's ~180s MCP HTTP request timeout and the 5m driver idle cap,
+ *  so human-gated waits do not spin tight LLM poll loops between answers. */
+export const POLL_LONG_WAIT_MS = 45_000;
+
 /** Default quiet period before a park escalates to a poll handle. Well under
  *  agy's ~180s request deadline; fast tools never see it. */
 export const ESCALATE_AFTER_MS = 20_000;
@@ -862,9 +871,27 @@ export interface PollView {
  *  evict first (a running call is never evicted while a newer one is). */
 export class EscalationRegistry {
 	#calls = new Map<string, PollView>();
+	#waiters = new Map<string, Set<() => void>>();
+
+	#wake(callId: string): void {
+		const set = this.#waiters.get(callId);
+		if (!set) return;
+		this.#waiters.delete(callId);
+		for (const fn of set) fn();
+	}
+
+	#wakeAll(): void {
+		const all = [...this.#waiters.values()];
+		this.#waiters.clear();
+		for (const set of all) {
+			for (const fn of set) fn();
+		}
+	}
+
 	clear(): boolean {
 		const hadCalls = this.#calls.size > 0;
 		this.#calls.clear();
+		this.#wakeAll();
 		return hadCalls;
 	}
 	#trim(): void {
@@ -891,6 +918,7 @@ export class EscalationRegistry {
 		e.text = text;
 		e.isError = isError;
 		if (images.length > 0) e.images = images;
+		this.#wake(callId);
 		this.#trim();
 	}
 	settleFailed(callId: string, reason: string): void {
@@ -898,11 +926,46 @@ export class EscalationRegistry {
 		if (!e) return;
 		e.state = "failed";
 		e.reason = reason;
+		this.#wake(callId);
 		this.#trim();
 	}
 	poll(callId: string): PollView | undefined {
 		const e = this.#calls.get(callId);
 		return e ? { ...e } : undefined;
+	}
+
+	/** Long-poll a running escalated call up to `maxWaitMs`. Resolves
+	 *  immediately if the call is unknown or already settled, when it settles
+	 *  or clears, or when `signal` aborts. Pure like poll(): never marks
+	 *  delivered. */
+	pollWait(callId: string, maxWaitMs = POLL_LONG_WAIT_MS, signal?: AbortSignal): Promise<PollView | undefined> {
+		const current = this.poll(callId);
+		if (!current || current.state !== "running" || maxWaitMs <= 0 || signal?.aborted) {
+			return Promise.resolve(current);
+		}
+		return new Promise((resolve) => {
+			let done = false;
+			let set = this.#waiters.get(callId);
+			if (!set) {
+				set = new Set();
+				this.#waiters.set(callId, set);
+			}
+			const finish = (): void => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", finish);
+				const bucket = this.#waiters.get(callId);
+				if (bucket) {
+					bucket.delete(finish);
+					if (bucket.size === 0) this.#waiters.delete(callId);
+				}
+				resolve(this.poll(callId));
+			};
+			set.add(finish);
+			const timer = setTimeout(finish, maxWaitMs);
+			signal?.addEventListener("abort", finish, { once: true });
+		});
 	}
 
 	/** Record that the model received this terminal result (the real poll
@@ -969,8 +1032,8 @@ export function formatEscalatedAck(e: BridgeEscalation): BridgeCallResultShape {
 			{
 				type: "text",
 				text: [
-					`STILL RUNNING: the pi tool "${e.name}" has not finished yet.`,
-					`Call ${POLL_TOOL_NAME} with callId "${e.callId}" to get the result. Poll again if it still reports running; you may do other work between polls.`,
+					`STILL RUNNING: the pi tool "${e.name}" has not finished yet (it may be waiting for user input or a long-running operation).`,
+					`Call ${POLL_TOOL_NAME} with callId "${e.callId}" immediately to wait for the result (${POLL_TOOL_NAME} long-polls until it finishes). Do NOT read files, search the web, or do other work between polls.`,
 					"Do NOT end your turn while this call is unresolved: keep polling until it reports done or failed. Ending the turn strands the result.",
 				].join("\n"),
 			},
@@ -993,7 +1056,12 @@ export function formatPollAnswer(callId: string, view: PollView | undefined): Br
 	}
 	if (view.state === "running") {
 		return {
-			content: [{ type: "text", text: `STILL RUNNING: "${view.name}" (callId ${callId}) has not finished. Poll again later.` }],
+			content: [
+				{
+					type: "text",
+					text: `STILL RUNNING: "${view.name}" (callId ${callId}) has not finished yet. Call ${POLL_TOOL_NAME} again immediately without doing other work in between.`,
+				},
+			],
 			isError: false,
 		};
 	}
@@ -1107,6 +1175,12 @@ export class ToolRoundTrips {
 	 *  fast calls settle synchronously and need no handle). */
 	poll(callId: string): PollView | undefined {
 		return this.#escalations.poll(callId);
+	}
+
+	/** Long-poll a running escalated call up to `maxWaitMs` so bridge_poll_result
+	 *  blocks quietly instead of spinning tight LLM turns. */
+	pollWait(callId: string, maxWaitMs = POLL_LONG_WAIT_MS, signal?: AbortSignal): Promise<PollView | undefined> {
+		return this.#escalations.pollWait(callId, maxWaitMs, signal);
 	}
 
 	/** Mark a terminal escalated result as received by the model. Only the
@@ -1587,7 +1661,141 @@ function emitToolUse(
  *  disk (observed live: edit_file, create_file, write_file on agy 1.5.11).
  *  Read/execute tools also match the arg-shape heuristic but produce no diff
  *  (unchanged content), so the gate avoids mislabeling them as edits. */
-const ACP_EDIT_TOOLS = new Set(["edit_file", "create_file", "write_to_file", "write_file"]);
+const ACP_EDIT_TOOLS = new Set([
+	"edit_file",
+	"create_file",
+	"write_to_file",
+	"write_file",
+	"replace_file",
+	"replace_file_content",
+	"multi_replace_file_content",
+]);
+
+/** Native local ACP file/directory tools whose known path keys map to local
+ *  filesystem paths. External MCP tools are excluded so arbitrary args like
+ *  `profile` or `file_content` are never turned into cwd-relative paths. */
+const ACP_FILE_TOOLS = new Set([
+	...ACP_EDIT_TOOLS,
+	"read_file",
+	"view_file",
+	"view_file_outline",
+	"view_code_item",
+	"list_dir",
+	"grep_search",
+	"find_by_name",
+]);
+
+const ACP_PATH_KEYS = [
+	"path",
+	"Path",
+	"file_path",
+	"FilePath",
+	"AbsolutePath",
+	"absolute_path",
+	"TargetFile",
+	"target_file",
+	"DirectoryPath",
+	"directory",
+	"Directory",
+	"SearchPath",
+	"search_path",
+	"SearchDirectory",
+	"search_directory",
+] as const;
+
+const ACP_COMMAND_KEYS = ["CommandLine", "command_line", "command"] as const;
+const ACP_CWD_KEYS = ["Cwd", "cwd"] as const;
+const ACP_QUERY_KEYS = ["query", "Query", "pattern", "Pattern"] as const;
+const ACP_FIND_QUERY_KEYS = [...ACP_QUERY_KEYS, "glob", "Glob", "name", "Name"] as const;
+const ACP_READ_RANGE_TOOLS = new Set(["read_file", "view_file"]);
+const ACP_START_LINE_KEYS = ["StartLine", "start_line", "startLine"] as const;
+const ACP_END_LINE_KEYS = ["EndLine", "end_line", "endLine"] as const;
+
+function acpPosIntArg(rec: Record<string, unknown>, keys: readonly string[]): number | undefined {
+	for (const k of keys) {
+		const v = rec[k];
+		if (typeof v === "number" && Number.isInteger(v) && v > 0) return v;
+	}
+	return undefined;
+}
+
+/** Bridge callId arg of an MCP tool call (bridge_poll_result requires it). */
+function callIdArg(args: Record<string, unknown>): string | undefined {
+	const v = args.callId;
+	return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** Extract allowlisted local path, command, cwd, read line range, and search
+ *  query metadata from an ACP native tool call's arguments. External MCP tools
+ *  skip local metadata mapping so foreign keys like `profile` or `file_content`
+ *  never become local file paths. Exact path and query strings are preserved. */
+function acpNativeMeta(
+	name: string,
+	args: Record<string, unknown> | undefined,
+	cwd: string,
+	mcpServer: string | undefined,
+	diffPath?: string,
+): {
+	resolvedFile?: string;
+	command?: string;
+	commandCwd?: string;
+	query?: string;
+	startLine?: number;
+	endLine?: number;
+} {
+	const rec = args ?? {};
+	const isLocal = !mcpServer;
+	let rawFile: string | undefined;
+	if (isLocal && ACP_FILE_TOOLS.has(name)) {
+		for (const k of ACP_PATH_KEYS) {
+			const v = rec[k];
+			if (typeof v === "string" && v.trim().length > 0) {
+				rawFile = v;
+				break;
+			}
+		}
+	}
+	const resolvedFile =
+		diffPath ?? (rawFile ? (path.isAbsolute(rawFile) ? rawFile : path.resolve(cwd, rawFile)) : undefined);
+	let command: string | undefined;
+	let commandCwd: string | undefined;
+	if (isLocal) {
+		for (const k of ACP_COMMAND_KEYS) {
+			const v = rec[k];
+			if (typeof v === "string" && v.length > 0) {
+				command = v;
+				break;
+			}
+		}
+		if (command !== undefined) {
+			for (const k of ACP_CWD_KEYS) {
+				const v = rec[k];
+				if (typeof v === "string" && v.trim().length > 0) {
+					commandCwd = path.isAbsolute(v) ? v : path.resolve(cwd, v);
+					break;
+				}
+			}
+		}
+	}
+	let query: string | undefined;
+	if (isLocal) {
+		const queryKeys = name === "find_by_name" ? ACP_FIND_QUERY_KEYS : ACP_QUERY_KEYS;
+		for (const k of queryKeys) {
+			const v = rec[k];
+			if (typeof v === "string" && v.length > 0) {
+				query = v;
+				break;
+			}
+		}
+	}
+	let startLine: number | undefined;
+	let endLine: number | undefined;
+	if (isLocal && ACP_READ_RANGE_TOOLS.has(name)) {
+		startLine = acpPosIntArg(rec, ACP_START_LINE_KEYS);
+		endLine = acpPosIntArg(rec, ACP_END_LINE_KEYS);
+	}
+	return { resolvedFile, command, commandCwd, query, startLine, endLine };
+}
 
 export function consumeActivity(
 	stream: AssistantMessageEventStream,
@@ -1626,21 +1834,6 @@ export function consumeActivity(
 			}
 			if (looksBackgroundNativeCall(activity.args)) feats.onBackgroundArg?.(activity.args);
 			return "continue";
-/** Bridge callId arg of an MCP tool call (bridge_poll_result requires it). */
-function callIdArg(args: Record<string, unknown>): string | undefined {
-	const v = args.callId;
-	return typeof v === "string" && v.length > 0 ? v : undefined;
-}
-
-/** File-path argument of an ACP edit tool (observed: `file_path`); other
- *  tool kinds (execute, read) don't carry one. Returns undefined for
- *  non-edit tools. */
-function acpEditFileArg(args: Record<string, unknown>): string | undefined {
-	for (const [k, v] of Object.entries(args)) {
-		if (typeof v === "string" && v.trim() && /file|path/i.test(k)) return v;
-	}
-	return undefined;
-}
 
 		case "tool_done": {
 			// Gate C (ACP): the server already executed the tool; nothing parks.
@@ -1652,29 +1845,35 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 			//      output the stream-json engine produces, one readFileSync.
 			if (feats.engine === "acp") {
 				const d = activity.diff;
-				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpEditFileArg(activity.args) : undefined;
-				const file = d?.path ?? (editFile ? (path.isAbsolute(editFile) ? editFile : path.resolve(cwd, editFile)) : undefined);
+				const { resolvedFile, command, commandCwd, query, startLine, endLine } = acpNativeMeta(
+					activity.name,
+					activity.args,
+					cwd,
+					activity.mcpServer,
+					d?.path,
+				);
+				const isEdit = !activity.mcpServer && ACP_EDIT_TOOLS.has(activity.name);
+				const editFile = d?.path ?? (isEdit ? resolvedFile : undefined);
 				let diffText = d ? formatInlineDiff(d.oldText ?? "", d.newText) : undefined;
-				if (!d && file) {
+				if (!d && editFile) {
 					let disk = "";
 					try {
-						disk = fs.readFileSync(file, "utf8");
+						disk = fs.readFileSync(editFile, "utf8");
 					} catch {
 						/* deleted or unreadable: diffEdit degrades to a summary */
 					}
-					diffText = diffCtx.diffEdit(file, disk).text;
+					diffText = diffCtx.diffEdit(editFile, disk).text;
 				}
-				const command = ["CommandLine", "command_line", "command"].map((k) => activity.args[k]).find((v): v is string => typeof v === "string" && v.length > 0);
 				let displayed = false;
 				try {
 					if (feats.onNativeEvent) {
-						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
+						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: resolvedFile, command, cwd: commandCwd, query, startLine, endLine, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
 						displayed = true;
 					}
 				} catch { /* A stale renderer must never fail the model turn. */ }
 				if (displayed) return "continue";
-				if (file) {
-					appendThinking(stream, blocks, `[agy edit: ${path.basename(file)}]\n`);
+				if (editFile) {
+					appendThinking(stream, blocks, `[agy edit: ${path.basename(editFile)}]\n`);
 					if (diffText) appendThinking(stream, blocks, `${diffText}\n`);
 				} else {
 					appendThinking(stream, blocks, `[agy tool: ${activity.name}]\n`);
@@ -1735,7 +1934,25 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 		case "tool_error":
 			if (feats.engine === "acp" && feats.onNativeEvent) {
 				try {
-					feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "failed", output: activity.message });
+					const { resolvedFile, command, commandCwd, query, startLine, endLine } = acpNativeMeta(
+						activity.name,
+						activity.args,
+						cwd,
+						activity.mcpServer,
+					);
+					feats.onNativeEvent({
+						name: activity.name,
+						mcpServer: activity.mcpServer,
+						status: "failed",
+						path: resolvedFile,
+						command,
+						cwd: commandCwd,
+						query,
+						startLine,
+						endLine,
+						output: activity.message,
+						callId: activity.args ? callIdArg(activity.args) : undefined,
+					});
 					return "continue";
 				} catch { /* Fall back to a thinking label. */ }
 			}
