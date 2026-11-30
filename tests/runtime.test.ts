@@ -356,6 +356,36 @@ test("bridgeRealm survives module reload with live member, prefers newest duplic
 	await sNew.leave();
 });
 
+test("an approval park with no streaming antigravity turn denies with the delegated-run reason", async () => {
+	withTmpAgentDir();
+	const realm = bridgeRealm();
+	const s1 = realm.join({
+		sessionId: () => "sess-idle",
+		streamSimple: makeStream("idle"),
+		hasActiveTurn: () => false,
+		conversationId: () => "conv-idle",
+	});
+	const a = await s1.attachBridge(makeDeps("t-idle"), () => {});
+	assert.equal(a.ok, true);
+	assert.ok(a.handle);
+	try {
+		const parked = await mcpPostApproval(a.handle.port, a.handle.realmToken);
+		assert.equal(parked.status, 200);
+		assert.ok(typeof parked.body.ticket === "string");
+		const poll = await fetch(`http://127.0.0.1:${a.handle.port}/approval/${parked.body.ticket as string}`, {
+			headers: { [TOKEN_HEADER]: a.handle.realmToken },
+		});
+		const decision = (await poll.json()) as { decision?: string; reason?: string };
+		assert.equal(decision.decision, "deny");
+		assert.ok(
+			(decision.reason ?? "").includes("no antigravity turn is streaming"),
+			`the deny must tell a delegated run why it cannot be approved, got: ${decision.reason}`,
+		);
+	} finally {
+		await s1.leave();
+	}
+});
+
 test("bridgeRealm fails closed requiring restart when an incompatible pre-upgrade writer is resident", async () => {
 	const dir = withTmpAgentDir();
 	const sessionsPath = path.join(dir, "antigravity-bridge", "sessions.json");
@@ -431,4 +461,73 @@ test("bridgeRealm fails closed requiring restart when an incompatible pre-upgrad
 	await legacyStore.flush();
 	const disk = JSON.parse(fs.readFileSync(sessionsPath, "utf8")) as Record<string, { conversationId: string }>;
 	assert.equal(disk["sid:parent"]?.conversationId, "conv-parent");
+});
+
+test("bridgeRealm fails closed on unbranded legacy realm (3ab778e) and pre-realm active flag (v1.13.2)", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const legacyActiveKey = Symbol.for("pi-antigravity-bridge:active");
+
+	// 1) Unbranded realm on REALM_KEY (commit 3ab778e) must fail closed without replacing it.
+	const unbrandedRealm = {
+		store: { get: () => null, set: () => {}, delete: () => {}, clear: () => {}, flush: async () => {}, size: 0 },
+		join: () => ({ attachBridge: async () => ({ ok: false, first: false }), leave: async () => {} }),
+	};
+	Reflect.set(globalThis, realmKey, unbrandedRealm);
+	assert.throws(() => bridgeRealm(), /restart Pi/i);
+	assert.equal(Reflect.get(globalThis, realmKey), unbrandedRealm);
+
+	// 2) Pre-realm v1.13.2 sets only Symbol.for("pi-antigravity-bridge:active") = true
+	//    with its unlocked SessionStore held in the extension closure.
+	Reflect.deleteProperty(globalThis, realmKey);
+	Reflect.set(globalThis, legacyActiveKey, true);
+	assert.throws(() => bridgeRealm(), /restart Pi/i);
+	assert.equal(Reflect.get(globalThis, realmKey), undefined);
+
+	// 3) Intermediate branded realm with clearNow() but missing currentClearEpoch() /
+	//    protocol marker (commit d40bf04) must also fail closed.
+	Reflect.deleteProperty(globalThis, legacyActiveKey);
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+	const preEpochRealm = {
+		[realmBrand]: true,
+		store: {
+			get: () => null,
+			set: () => {},
+			delete: () => {},
+			clear: () => {},
+			clearNow: async () => {},
+			flush: async () => {},
+			size: 0,
+		},
+		join: () => ({ attachBridge: async () => ({ ok: false, first: false }), leave: async () => {} }),
+		dispose: async () => {},
+	};
+	Reflect.set(globalThis, realmKey, preEpochRealm);
+	assert.throws(() => bridgeRealm(), /restart Pi/i);
+	assert.equal(Reflect.get(globalThis, realmKey), preEpochRealm);
+
+	// 4) Protocol v2 realm with currentFence/getChecked (commit 6c8d948) lacks
+	//    __clearId__ persistence and must also fail closed on /reload.
+	const realmProtocol = Symbol.for("pi-antigravity-bridge.realm.protocol");
+	const v2Realm = {
+		[realmBrand]: true,
+		[realmProtocol]: 2,
+		store: {
+			get: () => null,
+			getChecked: () => ({ ok: true, session: null, fence: { clearEpoch: 0, target: null } }),
+			set: () => true,
+			delete: () => true,
+			clear: () => {},
+			clearNow: async () => {},
+			currentClearEpoch: () => 0,
+			currentFence: () => ({ clearEpoch: 0, target: null }),
+			flush: async () => {},
+			size: 0,
+		},
+		join: () => ({ attachBridge: async () => ({ ok: false, first: false }), leave: async () => {} }),
+		dispose: async () => {},
+	};
+	Reflect.set(globalThis, realmKey, v2Realm);
+	assert.throws(() => bridgeRealm(), /restart Pi/i);
+	assert.equal(Reflect.get(globalThis, realmKey), v2Realm);
 });

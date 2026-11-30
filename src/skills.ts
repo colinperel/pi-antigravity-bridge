@@ -8,7 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseAllDocuments } from "yaml";
 
 export const ACTIVATE_SKILL_TOOL_NAME = "activate_skill";
 
@@ -21,63 +21,90 @@ export interface SkillLite {
 	dir: string;
 }
 
-export interface PiCommandLike {
+export interface PiSkillLike {
 	name: string;
 	description?: string;
-	source: string;
-	sourceInfo?: { path?: string };
+	filePath: string;
+	baseDir?: string;
+	disableModelInvocation?: boolean;
+}
+
+/** Extract the raw YAML frontmatter block: BOM stripping, CRLF/CR
+ *  normalization, and complete LF-delimited opening/closing `---` lines.
+ *  Splits on `\n` instead of using `/m` so Unicode line separators (U+2028,
+ *  U+2029) inside YAML scalars can never terminate frontmatter early. */
+function extractFrontmatterYaml(content: string): string | null {
+	const stripped = content.startsWith("\uFEFF") ? content.slice(1) : content;
+	const normalized = stripped.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+	const lines = normalized.split("\n");
+	if (lines.length < 2 || !/^---[ \t]*$/.test(lines[0]!)) return null;
+	for (let i = 1; i < lines.length; i++) {
+		if (/^---[ \t]*$/.test(lines[i]!)) {
+			return lines.slice(1, i).join("\n");
+		}
+	}
+	return null;
 }
 
 /** Read and verify a SKILL.md in a single pass, matching Pi's loadSkillFromFile:
  *  fails closed on read errors, malformed YAML, missing/empty description
- *  (e.g. missing closing `---`), or `disable-model-invocation: true`. */
+ *  (e.g. missing closing `---`), or `disable-model-invocation: true`.
+ *  Uses silent document parsing and content-free errors so rejected files cannot
+ *  leak lines via MCP error text or YAMLWarning stderr output. */
 export function readModelInvocableSkill(
 	filePath: string,
 ): { ok: true; body: string } | { ok: false; error: string } {
 	let raw: string;
 	try {
 		raw = fs.readFileSync(filePath, "utf8");
-	} catch (err) {
-		return { ok: false, error: `failed to read skill: ${err instanceof Error ? err.message : String(err)}` };
+	} catch {
+		return { ok: false, error: "failed to read skill" };
+	}
+	const yamlString = extractFrontmatterYaml(raw);
+	if (!yamlString) {
+		return { ok: false, error: "skill is missing a description" };
 	}
 	try {
-		const { frontmatter } = parseFrontmatter<Record<string, unknown>>(raw);
-		if (!frontmatter || typeof frontmatter !== "object") {
+		const docs = parseAllDocuments(yamlString, { logLevel: "silent" });
+		if (docs.length !== 1 || docs[0].errors.length > 0 || docs[0].warnings.length > 0) {
 			return { ok: false, error: "invalid skill frontmatter" };
 		}
-		const desc = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
+		const frontmatter = docs[0].toJS() as unknown;
+		if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) {
+			return { ok: false, error: "invalid skill frontmatter" };
+		}
+		const record = frontmatter as Record<string, unknown>;
+		const desc = typeof record.description === "string" ? record.description.trim() : "";
 		if (!desc) {
 			return { ok: false, error: "skill is missing a description" };
 		}
-		if (frontmatter["disable-model-invocation"] === true) {
+		if (record["disable-model-invocation"] === true) {
 			return { ok: false, error: "skill disables model invocation" };
 		}
 		return { ok: true, body: raw };
-	} catch (err) {
-		return { ok: false, error: `invalid skill frontmatter: ${err instanceof Error ? err.message : String(err)}` };
+	} catch {
+		return { ok: false, error: "invalid skill frontmatter" };
 	}
 }
 
-/** Extract model-invocable skills from Pi's `pi.getCommands()` output so the
- *  bridge mirrors Pi's exact loaded skill set (`--no-skills`, `--skill`,
- *  settings filters, package skills, `disable-model-invocation: true`, and
- *  project trust). */
-export function skillsFromCommands(commands: readonly PiCommandLike[]): SkillLite[] {
+/** Project Pi's loaded Skill metadata (from `before_agent_start`
+ *  `systemPromptOptions.skills`) without touching disk. Loaded eligibility is
+ *  the upper bound: a skill loaded with `disableModelInvocation: true` stays
+ *  excluded until Pi reloads, even if edited on disk. */
+export function skillsFromLoaded(skills: readonly PiSkillLike[]): SkillLite[] {
 	const seen = new Set<string>();
 	const out: SkillLite[] = [];
-	for (const cmd of commands) {
-		if (cmd.source !== "skill") continue;
-		const filePath = cmd.sourceInfo?.path;
-		if (typeof filePath !== "string" || !filePath) continue;
-		const name = cmd.name.startsWith("skill:") ? cmd.name.slice("skill:".length) : cmd.name;
-		if (!name || seen.has(name)) continue;
-		seen.add(name);
-		if (!readModelInvocableSkill(filePath).ok) continue;
+	for (const skill of skills) {
+		if (!skill || typeof skill.name !== "string" || !skill.name) continue;
+		if (typeof skill.filePath !== "string" || !skill.filePath) continue;
+		if (skill.disableModelInvocation === true) continue;
+		if (seen.has(skill.name)) continue;
+		seen.add(skill.name);
 		out.push({
-			name,
-			description: (cmd.description ?? "").replace(/\s+/g, " ").trim().slice(0, 160) || name,
-			filePath,
-			dir: path.dirname(filePath),
+			name: skill.name,
+			description: (skill.description ?? "").replace(/\s+/g, " ").trim().slice(0, 160) || skill.name,
+			filePath: skill.filePath,
+			dir: typeof skill.baseDir === "string" && skill.baseDir ? skill.baseDir : path.dirname(skill.filePath),
 		});
 	}
 	return out;

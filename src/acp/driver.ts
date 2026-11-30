@@ -32,7 +32,6 @@ import type {
 	DriverSnapshot,
 	DriverState,
 	DriverTurnRequest,
-	TurnCloseReason,
 	TurnDriver,
 	TurnHandle,
 	TurnOutcome,
@@ -48,8 +47,23 @@ export interface AcpDriverOptions {
 	/** Native agy only: isolate inherited global MCP from other pi sessions. */
 	isolateHome?: boolean;
 	extraEnv?: Record<string, string>;
-	/** Bridge registration for session/new AND session/load. */
-	mcpServers?: () => AcpMcpServer[];
+	/** Bridge registration for session/new AND session/load. Receives an opaque
+	 *  per-connection scope token so the bridge can attribute MCP `tools/list`
+	 *  fetches to the ACP process that issued them. */
+	mcpServers?: (scope?: string) => AcpMcpServer[];
+	/** Optional MCP tool catalog tracker for held sessions.
+	 *  `desired()` returns the catalog fingerprint wanted for the upcoming turn.
+	 *  When it differs from the fingerprint last served to a held session on the
+	 *  active connection, the driver recycles the connection so `session/load`
+	 *  runs on a fresh agy process (avoiding issue #21's stale update stream)
+	 *  and refreshes `tools/list`.
+	 *  `beginSetup(scope)`, when provided, is called before `session/new`,
+	 *  `session/load`, or a reused turn and returns a reader for the fingerprint
+	 *  actually served to `scope` since setup began (`undefined` if none). */
+	mcpCatalog?: {
+		desired: () => string;
+		beginSetup?: (scope?: string) => () => string | undefined;
+	};
 	/** Gate B stopgap: how ACP turns synthesize usage while the server sends
 	 *  none. A function is resolved per turn (follows live config, like bin).
 	 *  Default "estimate". */
@@ -118,8 +132,6 @@ interface ActiveTurn {
 	promptStarted: boolean;
 	aborted: boolean;
 	abortedBy: "signal" | "timer" | null;
-	onAbort?: () => void;
-	cancelTimer?: NodeJS.Timeout;
 	parks: number;
 	/** Wall-clock deadline of the overall timer; null while paused. */
 	overallDeadline: number | null;
@@ -164,6 +176,17 @@ export class AcpDriver implements TurnDriver {
 	#serverVersion: string | undefined;
 	#lastSessionId: string | undefined;
 	#agentInfo: { name?: string; title?: string } | undefined;
+	/** Live reader for the winning session registration's latest served catalog
+	 *  fingerprint (keyed by sessionId on the current connection). Consulted right
+	 *  before reuse so lazy, between-turn, and failed-turn tools/list fetches are
+	 *  all observed accurately. */
+	#sessionCatalogReaders = new Map<string, () => string | undefined>();
+	/** Connections that suffered an uncancelled timed-out session setup
+	 *  (session/new or session/load). A timed-out JSON-RPC request only rejects
+	 *  the local waiter, so a late MCP tools/list fetch from the timed-out
+	 *  attempt cannot be distinguished from a later attempt's fetch on an
+	 *  unscoped MCP route; leave served catalogs unknown on that connection. */
+	#ambiguousCatalogConns = new WeakSet<AcpConnection>();
 
 	constructor(opts: AcpDriverOptions) {
 		this.#opts = opts;
@@ -279,9 +302,12 @@ export class AcpDriver implements TurnDriver {
 		// Abort wiring first: a kill during session setup must still settle the
 		// turn (Gate D teardown applies from the first request).
 		if (request.signal) {
-			turn.onAbort = () => void this.#abortTurn(turn);
-			if (request.signal.aborted) turn.onAbort();
-			else request.signal.addEventListener("abort", turn.onAbort, { once: true });
+			const onAbort = () => void this.#abortTurn(turn);
+			if (request.signal.aborted) {
+				onAbort();
+			} else {
+				request.signal.addEventListener("abort", onAbort, { once: true });
+			}
 		}
 
 		// Execute asynchronously: the handle returns as soon as the prompt is
@@ -297,8 +323,19 @@ export class AcpDriver implements TurnDriver {
 		// fallback (issue #25): everything after session setup must read the
 		// swapped variant.
 		let request = turn.request;
+		const catalogKey = this.#opts.mcpCatalog?.desired();
+		if (
+			request.conversationId &&
+			catalogKey !== undefined &&
+			this.#conn?.alive &&
+			this.#conn.hasSession(request.conversationId) &&
+			(this.#ambiguousCatalogConns.has(this.#conn) ||
+				this.#observedCatalogKey(this.#conn, request.conversationId) !== catalogKey)
+		) {
+			this.#log("session-catalog-refresh", { sessionId: request.conversationId });
+			this.#recycleForCatalogRefresh();
+		}
 		const conn = await this.#ensureConnection(request);
-		if (turn.closed) return;
 		let reused = false;
 
 		// Session: load (resume) or create. Load failures fall back to a fresh
@@ -309,19 +346,29 @@ export class AcpDriver implements TurnDriver {
 					reused = true;
 					this.#log("session-reuse", { sessionId: request.conversationId });
 				} else {
+					const regScope = randomUUID();
+					const readServed = this.#opts.mcpCatalog?.beginSetup?.(regScope);
 					this.#log("session-load", { sessionId: request.conversationId });
 					this.#stats.sessionsLoaded += 1;
-					await conn.loadSession(request.conversationId, request.cwd);
+					try {
+						await conn.loadSession(request.conversationId, request.cwd, regScope);
+					} catch (loadErr) {
+						if (loadErr instanceof JsonRpcTimeoutError) {
+							this.#markCatalogAmbiguous(conn);
+						}
+						throw loadErr;
+					}
+					this.#setSessionCatalogReader(conn, request.conversationId, catalogKey, readServed);
 				}
 				turn.sessionId = request.conversationId;
 			} else {
 				const created = await this.#newSessionWithOptionalRetry(conn, turn);
 				turn.sessionId = created.sessionId;
+				this.#setSessionCatalogReader(conn, created.sessionId, catalogKey, created.readServedCatalog);
 				this.#stats.sessionsCreated += 1;
 				this.#log("session-new", { sessionId: created.sessionId });
 			}
 		} catch (err) {
-			if (turn.closed) return;
 			if (turn.aborted) {
 				this.#settle(turn, {
 					conversationId: turn.sessionId,
@@ -348,10 +395,16 @@ export class AcpDriver implements TurnDriver {
 					return;
 				}
 				try {
-					const created = await conn.newSession(request.cwd);
+					const regScope = randomUUID();
+					const readServed = this.#opts.mcpCatalog?.beginSetup?.(regScope);
+					const created = await conn.newSession(request.cwd, regScope);
 					turn.sessionId = created.sessionId;
+					this.#setSessionCatalogReader(conn, created.sessionId, catalogKey, readServed);
 					this.#stats.sessionsCreated += 1;
 				} catch (err2) {
+					if (err2 instanceof JsonRpcTimeoutError) {
+						this.#markCatalogAmbiguous(conn);
+					}
 					this.#failTurn(turn, `ACP session failed: ${describe(err2)}`);
 					return;
 				}
@@ -394,8 +447,6 @@ export class AcpDriver implements TurnDriver {
 			return;
 		}
 
-		if (turn.closed) return;
-
 		// Config: model + mode. Model failure fails the turn (wrong-model turns
 		// are a parity break); mode failure is best-effort (auto policy makes
 		// the modes converge anyway).
@@ -425,7 +476,6 @@ export class AcpDriver implements TurnDriver {
 				this.#failTurn(turn, `ACP before-prompt hook failed: ${describe(err)}`);
 				return;
 			}
-			if (turn.closed) return;
 			turn.promptStarted = true;
 			const result = await this.#sessionStep(
 				conn,
@@ -484,7 +534,7 @@ export class AcpDriver implements TurnDriver {
 			try {
 				await conn.setConfigOption(turn.sessionId, "mode", acpMode(request.mode, request.skipPermissions));
 			} catch (err) {
-				if (!turn.closed) this.#log("mode-apply-failed", { message: describe(err) });
+				this.#log("mode-apply-failed", { message: describe(err) });
 			}
 		})();
 	}
@@ -515,8 +565,20 @@ export class AcpDriver implements TurnDriver {
 			if (!retryable()) throw err;
 			this.#log("session-reload-retry", { sessionId: turn.sessionId, message: describe(err) });
 			conn.dropSession(turn.sessionId);
+			this.#sessionCatalogReaders.delete(turn.sessionId);
 			this.#stats.sessionsLoaded += 1;
-			await conn.loadSession(turn.sessionId, turn.request.cwd);
+			const regScope = randomUUID();
+			const reloadedCatalogKey = this.#opts.mcpCatalog?.desired();
+			const readReloadedServed = this.#opts.mcpCatalog?.beginSetup?.(regScope);
+			try {
+				await conn.loadSession(turn.sessionId, turn.request.cwd, regScope);
+			} catch (loadErr) {
+				if (loadErr instanceof JsonRpcTimeoutError) {
+					this.#markCatalogAmbiguous(conn);
+				}
+				throw loadErr;
+			}
+			this.#setSessionCatalogReader(conn, turn.sessionId, reloadedCatalogKey, readReloadedServed);
 			if (!retryable()) throw err;
 			this.#armIdle(turn);
 			if (onReload) await onReload();
@@ -547,7 +609,53 @@ export class AcpDriver implements TurnDriver {
 		turn.buffer.push(activity);
 	}
 
-	#onConnectionUpdate(sessionId: string | null, update: unknown): void {
+	#markCatalogAmbiguous(conn: AcpConnection): void {
+		this.#ambiguousCatalogConns.add(conn);
+		if (this.#conn === conn) {
+			this.#sessionCatalogReaders.clear();
+		}
+	}
+
+	#setSessionCatalogReader(
+		conn: AcpConnection,
+		sessionId: string,
+		desiredKey: string | undefined,
+		readServed: (() => string | undefined) | undefined,
+	): void {
+		if (desiredKey === undefined || this.#conn !== conn || !sessionId) return;
+		if (this.#ambiguousCatalogConns.has(conn)) {
+			this.#sessionCatalogReaders.delete(sessionId);
+			return;
+		}
+		if (readServed) {
+			this.#sessionCatalogReaders.set(sessionId, readServed);
+		} else {
+			// Caller supplied desired() without beginSetup(); trust desiredKey at registration.
+			this.#sessionCatalogReaders.set(sessionId, () => desiredKey);
+		}
+	}
+
+	#observedCatalogKey(conn: AcpConnection, sessionId: string): string | undefined {
+		if (this.#ambiguousCatalogConns.has(conn)) return undefined;
+		return this.#sessionCatalogReaders.get(sessionId)?.();
+	}
+
+	/** Tear down the current connection so a catalog refresh loads the existing
+	 *  conversation on a fresh agy process (re-loading a held session on the
+	 *  same process hits issue #21's stale update stream on agy 1.5.13). */
+	#recycleForCatalogRefresh(): void {
+		const oldConn = this.#conn;
+		if (!oldConn) return;
+		this.#stats.kills += 1;
+		this.#conn = undefined;
+		this.#sessionCatalogReaders.clear();
+		this.#state = "dead";
+		oldConn.abortAll("mcp catalog refresh");
+		oldConn.kill();
+	}
+
+	#onConnectionUpdate(conn: AcpConnection, sessionId: string | null, update: unknown): void {
+		if (this.#conn !== conn) return;
 		const turn = this.#active;
 		if (!turn || turn.closed) return;
 		if (sessionId !== null && sessionId !== turn.sessionId) return;
@@ -628,14 +736,7 @@ export class AcpDriver implements TurnDriver {
 					turn.sawToolError = true;
 					turn.lastToolError = { name, message: mapped.message };
 				}
-				this.#emit(turn, {
-					type: "tool_error",
-					name,
-					...(entry?.args ? { args: entry.args } : {}),
-					message: mapped.message,
-					mcpServer: mapped.mcpServer ?? entry?.mcpServer,
-					toolCallId: mapped.toolCallId,
-				});
+				this.#emit(turn, { type: "tool_error", name, message: mapped.message, mcpServer: mapped.mcpServer ?? entry?.mcpServer, toolCallId: mapped.toolCallId });
 				return;
 			}
 			case "replay_user":
@@ -653,6 +754,7 @@ export class AcpDriver implements TurnDriver {
 		}
 		const turn = this.#active;
 		this.#conn = undefined;
+		this.#sessionCatalogReaders.clear();
 		this.#state = "dead";
 		// Teardown exits (abort kill, shutdown, idle recycle) are deliberate:
 		// their stderr tail must never reach the UI. Only a live turn dying
@@ -708,15 +810,15 @@ export class AcpDriver implements TurnDriver {
 				: undefined,
 			permissionParkMs: this.#opts.permissionParkMs,
 			sessionOpTimeoutMs: this.#opts.sessionOpTimeoutMs,
-			onUpdate: (sessionId, update) => this.#onConnectionUpdate(sessionId, update),
+			onUpdate: (sessionId, update) => this.#onConnectionUpdate(conn, sessionId, update),
 			onExit: (info) => this.#onConnectionExit(conn, info),
 		});
 		this.#conn = conn;
+		this.#sessionCatalogReaders.clear();
 		this.#log("spawn", { bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin });
 		return conn
 			.start()
 			.then(() => {
-				if (this.#conn !== conn) return conn;
 				this.#serverVersion = conn.serverVersion();
 				const info = conn.agentInfo as { name?: unknown; title?: unknown } | undefined;
 				this.#agentInfo = {
@@ -729,12 +831,10 @@ export class AcpDriver implements TurnDriver {
 			.catch((err) => {
 				// A server that spawned but failed the handshake (init timeout,
 				// auth hang) must not leak: it is detached, so it outlives pi.
-				if (this.#conn === conn) {
-					this.#state = "dead";
-					this.#conn = undefined;
-					this.#log("start-failed", { message: describe(err) });
-				}
+				this.#state = "dead";
+				this.#conn = undefined;
 				conn.kill();
+				this.#log("start-failed", { message: describe(err) });
 				throw err;
 			});
 	}
@@ -758,12 +858,15 @@ export class AcpDriver implements TurnDriver {
 			// server never answers.
 			const started = this.#nowMs();
 			const check = setInterval(() => {
+				if (turn.closed) {
+					clearInterval(check);
+					return;
+				}
 				if (this.#nowMs() - started > 10_000) {
 					clearInterval(check);
 					this.#teardownAbort(turn);
 				}
 			}, 250);
-			turn.cancelTimer = check;
 		} catch (err) {
 			this.#log("cancel-failed", { message: describe(err) });
 			this.#teardownAbort(turn);
@@ -944,8 +1047,6 @@ export class AcpDriver implements TurnDriver {
 		turn.closed = true;
 		if (turn.overallTimer) clearTimeout(turn.overallTimer);
 		if (turn.idleTimer) clearTimeout(turn.idleTimer);
-		clearInterval(turn.cancelTimer);
-		if (turn.onAbort) turn.request.signal?.removeEventListener("abort", turn.onAbort);
 		this.#active = undefined;
 		this.#state = this.#conn?.alive ? "ready" : "dead";
 		if (outcome.conversationId) this.#lastSessionId = outcome.conversationId;
@@ -976,10 +1077,22 @@ export class AcpDriver implements TurnDriver {
 		return (typeof opt === "function" ? opt() : opt) === true;
 	}
 
-	async #newSessionWithOptionalRetry(conn: AcpConnection, turn: ActiveTurn): Promise<{ sessionId: string }> {
+	async #newSessionWithOptionalRetry(
+		conn: AcpConnection,
+		turn: ActiveTurn,
+	): Promise<{ sessionId: string; readServedCatalog: (() => string | undefined) | undefined }> {
+		const attempt = async () => {
+			const regScope = randomUUID();
+			const readServedCatalog = this.#opts.mcpCatalog?.beginSetup?.(regScope);
+			const created = await conn.newSession(turn.request.cwd, regScope);
+			return { sessionId: created.sessionId, readServedCatalog };
+		};
 		try {
-			return await conn.newSession(turn.request.cwd);
+			return await attempt();
 		} catch (err) {
+			if (err instanceof JsonRpcTimeoutError) {
+				this.#markCatalogAmbiguous(conn);
+			}
 			if (
 				err instanceof JsonRpcTimeoutError &&
 				!turn.aborted &&
@@ -987,7 +1100,14 @@ export class AcpDriver implements TurnDriver {
 				this.#sessionRetryOnTimeout()
 			) {
 				this.#log("session-new-retry", { timeoutMs: err.timeoutMs });
-				return await conn.newSession(turn.request.cwd);
+				try {
+					return await attempt();
+				} catch (retryErr) {
+					if (retryErr instanceof JsonRpcTimeoutError) {
+						this.#markCatalogAmbiguous(conn);
+					}
+					throw retryErr;
+				}
 			}
 			throw err;
 		}
@@ -1059,23 +1179,23 @@ export class AcpDriver implements TurnDriver {
 
 	// --- TurnDriver surface ----------------------------------------------------
 
-	async close(reason: TurnCloseReason, cause?: string): Promise<void> {
+	async close(reason: "recycle" | "shutdown", cause?: string): Promise<void> {
 		this.#log(`close:${reason}${cause ? `:${cause}` : ""}`);
 		const turn = this.#active;
 		if (turn && !turn.closed) {
-			const action = reason === "preempt" ? "preempted" : reason === "recycle" ? "recycled" : "shut down";
 			this.#settle(turn, {
 				conversationId: turn.sessionId,
 				status: "ERROR",
 				response: turn.response.text,
-				error: `ACP driver ${action} mid-turn${cause ? ` (${cause})` : ""}`,
+				error: `ACP driver ${reason === "recycle" ? "recycled" : "shut down"} mid-turn${cause ? ` (${cause})` : ""}`,
 				finished: true,
-				aborted: reason === "preempt",
+				aborted: false,
 			});
 		}
 		this.#conn?.abortAll(`driver ${reason}`);
 		this.#conn?.kill();
 		this.#conn = undefined;
+		this.#sessionCatalogReaders.clear();
 		this.#state = "dead";
 	}
 

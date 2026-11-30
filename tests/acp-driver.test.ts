@@ -42,6 +42,10 @@ async function runDriver(
 		usageEstimate?: "estimate" | "direct" | "off";
 		permissionPolicy?: () => "auto" | "deny";
 		gateActive?: () => boolean;
+		mcpCatalog?: {
+			desired: () => string;
+			beginSetup?: () => () => string | undefined;
+		};
 		onPermissionRequest?: AcpPermissionHandler;
 		onSessionBound?: (info: { sessionId: string; reused: boolean; fresh: boolean }) => void;
 		onBeforePrompt?: (info: { sessionId: string }) => void;
@@ -64,6 +68,7 @@ async function runDriver(
 		usageEstimate: opts.usageEstimate,
 		permissionPolicy: opts.permissionPolicy,
 		gateActive: opts.gateActive,
+		mcpCatalog: opts.mcpCatalog,
 		onPermissionRequest: opts.onPermissionRequest,
 		permissionParkMs: opts.permissionParkMs,
 		log: opts.log ?? (() => {}),
@@ -312,6 +317,50 @@ describe("acp/driver session reuse", () => {
 		const methods = sentRequests(run._logPath).map((r) => r.method);
 		assert.equal(methods.filter((m) => m === "session/load").length, 1);
 		assert.equal(methods.filter((m) => m === "session/prompt").length, 2);
+	});
+
+	test("a held session recycles to a fresh connection when mcpCatalog changes and reuses when stable", async () => {
+		let desired = "[]";
+		let served: string | undefined = "[]";
+		const logs: string[] = [];
+		const run = await tracked("happy", {
+			prompt: "turn-1",
+			mcpCatalog: {
+				desired: () => desired,
+				beginSetup: () => {
+					const captured = served;
+					return () => captured;
+				},
+			},
+			log: (msg) => logs.push(msg),
+		});
+		assert.equal(run.driver.snapshot().stats.spawns, 1);
+
+		// Empty -> nonempty transition recycles the connection (fresh agy process,
+		// avoiding issue #21's stale update stream) and reloads the existing session.
+		desired = '[["merge","Merge branch"]]';
+		served = "[]"; // Simulate transient unreadable skill during tools/list!
+		const t2 = await nextTurn(run, SESSION_ID);
+		assert.equal(t2.status, "OK");
+		assert.ok(logs.includes("session-catalog-refresh"));
+		assert.equal(run.driver.snapshot().stats.spawns, 2, "refresh must spawn a fresh connection");
+
+		// Because tools/list served "[]" instead of desired, the next turn with
+		// the same desired catalog must STILL refresh rather than sticking.
+		served = desired;
+		const t3 = await nextTurn(run, SESSION_ID);
+		assert.equal(t3.status, "OK");
+		assert.equal(run.driver.snapshot().stats.spawns, 3, "mismatch between served and desired must trigger refresh");
+
+		// Once served matches desired, the held session and connection are reused.
+		const t4 = await nextTurn(run, SESSION_ID);
+		assert.equal(t4.status, "OK");
+		assert.ok(logs.includes("session-reuse"));
+		assert.equal(run.driver.snapshot().stats.spawns, 3, "steady-state turn must reuse connection");
+
+		const loadReqs = sentRequests(run._logPath).filter((r) => r.method === "session/load");
+		assert.equal(loadReqs.length, 2);
+		assert.ok(Array.isArray((loadReqs[0]?.params as { mcpServers?: unknown[] } | undefined)?.mcpServers));
 	});
 });
 
@@ -893,41 +942,6 @@ describe("acp/driver shutdown latch", () => {
 		// Respawn-after-close is pinned by the shutdown-latch test above: the
 		// same #ensureConnection path brings the connection back on the next turn.
 	});
-});
-
-test("ACP preemption cancels permissions and releases the queue for a fresh prompt", async () => {
-	const dir = tmpDir();
-	let permissionRequested!: () => void;
-	const waiting = new Promise<void>((resolve) => { permissionRequested = resolve; });
-	let cancelled = false;
-	const driver = new AcpDriver({
-		bin: process.execPath,
-		binArgs: [FAKE_SERVER],
-		extraEnv: { ACP_FAKE_SCENARIO: "permission" },
-		onPermissionRequest: () => {
-			permissionRequested();
-			return new Promise<undefined>(() => {});
-		},
-		log: (msg, data) => {
-			if (msg === "permission" && (data as { policy?: string })?.policy === "cancel") cancelled = true;
-		},
-	});
-	try {
-		const request = { cwd: dir, model: "gemini-3.8-flash", mode: "accept-edits" as const, conversationId: null };
-		const parked = await driver.run({ ...request, prompt: "first", skipPermissions: false });
-		await waiting;
-		const summary = driver.run({ ...request, prompt: "summarize", skipPermissions: true });
-		await driver.close("preempt", "ephemeral helper");
-		const cancelledOnClose = cancelled;
-		const summarized = await (await summary).outcome;
-		assert.equal((await parked.outcome).aborted, true);
-		assert.equal(cancelledOnClose, true, "the parked permission was cancelled without waiting for process exit");
-		assert.equal(summarized.response, "PERMIS");
-		assert.equal(driver.snapshot().stats.spawns, 2);
-	} finally {
-		await driver.close("shutdown");
-		fs.rmSync(dir, { recursive: true, force: true });
-	}
 });
 
 describe("acp/driver usage synthesis (Gate B stopgap)", () => {

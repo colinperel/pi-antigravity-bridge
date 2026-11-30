@@ -11,6 +11,8 @@ import path from "node:path";
 import { test } from "vitest";
 import { normalizeContext, type Api, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
+	ACP_TOOL_NOTE,
+	CODEMODE_NOTE,
 	SYSTEM_PROMPT_END,
 	SYSTEM_PROMPT_PREAMBLE,
 	TOOL_PRIORITY_NOTE,
@@ -94,6 +96,97 @@ test("empty-string system prompt is treated as absent", () => {
 	assert.equal(buildFullPrompt("", "", "hello"), "hello");
 });
 
+test("ACP direct-builtin sessions append the stall-guard note; other shapes do not", () => {
+	const out = buildFullPrompt(SYS, "", "hello", { acpToolsDirect: true });
+	assert.ok(out.includes(ACP_TOOL_NOTE), "ACP note rides the prompt");
+	// Inside the delimited block, after the shared note.
+	const iShared = out.indexOf(TOOL_PRIORITY_NOTE);
+	const iAcp = out.indexOf(ACP_TOOL_NOTE);
+	assert.ok(iAcp > iShared && iAcp < out.indexOf(SYSTEM_PROMPT_END));
+	// The fallback engines keep the byte-identical prompt of today.
+	assert.equal(buildFullPrompt(SYS, "", "hello").includes(ACP_TOOL_NOTE), false);
+	assert.equal(buildFullPrompt(SYS, "", "hello", { acpToolsDirect: false }).includes(ACP_TOOL_NOTE), false);
+});
+
+test("ACP stall-guard note steers long commands to bridge bash", () => {
+	// Observed live 2026-11-26: agy on ACP ran a 10-minute sleep with its
+	// native execute tool; the silent command hit the 5-minute stall guard
+	// and was killed with no result. The note must bound native waits.
+	assert.match(ACP_TOOL_NOTE, /Pi Bridge bash tool/);
+	assert.match(ACP_TOOL_NOTE, /five minutes/);
+	assert.match(ACP_TOOL_NOTE, /killed/);
+	assert.match(ACP_TOOL_NOTE, /STILL RUNNING|poll/);
+});
+
+test("codemode and ACP notes compose after the shared note", () => {
+	const out = buildFullPrompt(SYS, "", "hello", { codemodeOnly: true, acpToolsDirect: true });
+	const iShared = out.indexOf(TOOL_PRIORITY_NOTE);
+	const iAcp = out.indexOf(ACP_TOOL_NOTE);
+	const iCode = out.indexOf(CODEMODE_NOTE);
+	assert.ok(iShared >= 0 && iAcp > iShared && iCode > iAcp);
+});
+
+test("ACP note gating probes bash activity, not just config (factory level)", async () => {
+	type Probe = boolean | ((name: string) => boolean);
+	const mkHarness = (probe: Probe): Harness => {
+		const seen: { opts?: DriverTurnRequest } = {};
+		const driver: StreamDriver = {
+			run: async (opts: DriverTurnRequest) => {
+				seen.opts = opts;
+				return {
+					id: "fake-turn",
+					outcome: Promise.resolve({
+						status: "OK",
+						response: "ok",
+						finished: true,
+						aborted: false,
+						conversationId: "conv-acp-note",
+					}),
+					next: async () => null,
+					pushExternal: () => {},
+				};
+			},
+		} as unknown as StreamDriver;
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-note-"));
+		const streamSimple = createStreamSimple({
+			entries: [{ id: "gemini-flash", full: "gemini-3.6-flash" }],
+			store: new SessionStore(path.join(dir, "sessions.json")),
+			driver,
+			acpDriver: driver,
+			roundTrips: new ToolRoundTrips(driver),
+			engine: "acp",
+			hasActiveTool:
+				typeof probe === "function"
+					? probe
+					: (name: string) => probe || name !== "bash",
+		});
+		return { seen, streamSimple, dir };
+	};
+	await withEnv({ AGY_SYSTEM_PROMPT: "on", AGY_AGENT: undefined }, async () => {
+		resetSyspromptAgentForTests();
+		const on = mkHarness(true);
+		const off = mkHarness(false);
+		const stale = mkHarness(() => {
+			throw new Error("stale pi handle after /reload");
+		});
+		try {
+			await runTurn(on, "hello", SYS);
+			await runTurn(off, "hello", SYS);
+			// A throwing probe is the stale-handle case (codemodeNote guards the
+			// same throw); the note must fall back to riding, not kill the turn.
+			await runTurn(stale, "hello", SYS);
+			assert.ok(String(on.seen.opts?.prompt).includes(ACP_TOOL_NOTE), "bash active: note rides the inline ACP prompt");
+			assert.equal(String(off.seen.opts?.prompt).includes(ACP_TOOL_NOTE), false, "bash inactive: the note must not advertise tools pi does not have");
+			assert.ok(String(stale.seen.opts?.prompt).includes(ACP_TOOL_NOTE), "throwing probe: note rides via the true fallback and the turn completes");
+			assert.ok(String(on.seen.opts?.prompt).includes(TOOL_PRIORITY_NOTE));
+		} finally {
+			fs.rmSync(on.dir, { recursive: true, force: true });
+			fs.rmSync(off.dir, { recursive: true, force: true });
+			fs.rmSync(stale.dir, { recursive: true, force: true });
+		}
+	});
+});
+
 test("order: system prompt block, then digest, then user prompt", () => {
 	const out = buildFullPrompt(SYS, "[pi compaction summary]\nwe chose sqlite", "do it");
 	const iSys = out.indexOf(SYS);
@@ -141,7 +234,9 @@ interface Harness {
 	dir: string;
 }
 
-function gateHarness(): Harness {
+type HarnessLogs = Array<{ event: string; data?: unknown; level?: string }>;
+
+function gateHarness(logs: HarnessLogs = []): Harness {
 	const seen: { opts?: DriverTurnRequest } = {};
 	const driver: StreamDriver = {
 		run: async (opts: DriverTurnRequest) => {
@@ -167,6 +262,7 @@ function gateHarness(): Harness {
 		store: new SessionStore(path.join(dir, "sessions.json")),
 		driver,
 		roundTrips: new ToolRoundTrips(driver),
+		log: (event, data, level) => logs.push({ event, data, level }),
 	});
 	return { seen, streamSimple, dir };
 }
@@ -210,6 +306,37 @@ test("gate: fresh conversation stages the system prompt as an agent, not prompt 
 			const md = fs.readFileSync(path.join(root, agent, "agent.md"), "utf8");
 			assert.ok(md.includes(SYS));
 			assert.ok(md.includes(TOOL_PRIORITY_NOTE));
+		} finally {
+			fs.rmSync(h.dir, { recursive: true, force: true });
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+test("staged carrier logs the sysprompt-scrub telemetry (issue #30)", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gate-agents-"));
+	await withEnv({ AGY_SYSTEM_PROMPT: "on", AGY_AGENT: undefined, AGY_AGENTS_ROOT: root }, async () => {
+		resetSyspromptAgentForTests();
+		const logs: HarnessLogs = [];
+		const h = gateHarness(logs);
+		try {
+			const sys = [
+				"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files.",
+				"",
+				"- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md)",
+			].join("\n");
+			await runTurn(h, "hello", sys);
+			const agent = h.seen.opts?.agent ?? "";
+			assert.ok(agent.startsWith("pi-bridge-sys-"), "carrier agent passed via --agent");
+			// Separates "scrub ran, still 429" from "pi reworded upstream and
+			// the scrub no longer matches" when the backend rejects a carrier.
+			const ev = logs.find((l) => l.event === "sysprompt-scrub");
+			assert.ok(ev, "sysprompt-scrub telemetry event expected");
+			assert.deepEqual(ev.data, { opening: true, docsLine: true });
+			const md = fs.readFileSync(path.join(root, agent, "agent.md"), "utf8");
+			assert.equal(md.includes("running inside pi, a coding agent harness"), false);
+			assert.equal(md.includes("When asked about: extensions"), false);
+			assert.ok(md.includes("running inside the pi coding agent harness"));
 		} finally {
 			fs.rmSync(h.dir, { recursive: true, force: true });
 			fs.rmSync(root, { recursive: true, force: true });

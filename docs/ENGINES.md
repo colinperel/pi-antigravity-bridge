@@ -4,6 +4,12 @@ Turns run through one of two engines behind the same provider surface (`config.e
 
 Both engines require the same `agy` CLI installation and use its cached Google credentials. There is no separate ACP binary or second sign-in.
 
+## Native tools and the bridge catalog
+
+On BOTH engines, agy's native tool calls execute agy-side: on ACP after a permission frame (provider Gate C - "the server already executed the tool; nothing parks"), on stream-json through its own loop while pi renders the steps (pi re-executes only read-only calls for card rendering; mutating ones replay through a display-only wrapper). The escalation, poll long-wait, and turn-end handoff machinery covers MCP-routed bridge calls on both engines; a silent native command outlasting the idle guard dies on both (ACP: the bridge's 5-minute stall guard, observed live 2026-11-26; stream-json: pi's idle cap, issue #21).
+
+The bridge catalog is where the engines differ: `bridgeTools: "all"` declares pi's default builtins (read, ls, grep, find, edit, write, bash) directly on ACP - pi's tool surface is otherwise unreachable there - while stream-json keeps the default-builtin-free catalog (the fallback contract; pi 1.x builtin MCP and tool_search tools bridge on BOTH engines through the proxied pair, issue #34). The system prompt gains an ACP note (only when bash is actually active) steering anything longer than a minute onto the bridge bash.
+
 - **acp** (default): `agy acp`, JSON-RPC 2.0 over stdio. Verified live on agy 1.5.3 with text streaming, exact token usage, session resume, bridge tools, separate model/thinking options, and notification-based cancellation.
 - **stream-json** (fallback): a persistent `agy` CLI process using the stream-json protocol. Live token usage and conversation resume via `--conversation`.
 
@@ -31,12 +37,15 @@ Existing installs clean up the retired ACP server only under `~/.local/opt/agy-a
 | Session resume | `--conversation <id>` | `session/load` and `session/new` |
 | Turn cancel | Kills process group | `session/cancel` notification, with teardown fallback |
 | MCP tool bridge | Isolated per-session MCP home (`--gemini_dir`); global registration is the probe-verified fallback | Direct `mcpServers` plus a sanitized private MCP home |
+| Pi builtins in the bridge catalog | Core builtins not bridged (native commands run agy-side; catalog keeps the default-builtin-free contract); pi 1.x builtin MCP/tool_search tools bridge through the info/call pair (#34) | Declared directly under `bridgeTools: "all"` (when bash is active in pi); pi 1.x builtin MCP/tool_search tools ride the info/call pair |
+| Long silent native commands | Killed by pi's idle cap (issue #21) | Killed by the bridge's 5-minute stall guard (observed live) |
 | Tool visibility | Native re-exec plus wrapper replay | Display-only native tool cards |
 | Context digest | Inline prompt text | `embeddedContext` resource block |
 | System prompt | Staged agy agent file | Prepended to the first prompt |
+| Gemini quota rate | Custom-agent rate on agy ≥ 1.5.17: 4× quota per token ([#1890](https://github.com/google-antigravity/antigravity-cli/issues/1890), vendor-intentional) | Standard rate (no `--agent`) |
 | Authentication | Shared `agy` CLI credentials | Shared `agy` CLI credentials |
 | Wire protocol | CLI NDJSON stream | JSON-RPC 2.0 over stdio |
 
 ## Switching and authentication
 
-Switch with `/agy engine acp|stream-json`, then restart pi. `/agy auth` and `/agy auth-manual` show the shared CLI authentication instructions. `/agy doctor` checks the CLI version and reports the active ACP server version without spending tokens. Sessions are engine-scoped, so switching engines never crosses conversations.
+Switch with `/agy engine acp|stream-json`, then restart pi. Selecting stream-json shows a one-time warning modal first (4× custom-agent quota rate on agy 1.5.17+, [#1890](https://github.com/google-antigravity/antigravity-cli/issues/1890)); keeping it records the acknowledgment and never re-asks. `/agy auth` and `/agy auth-manual` show the shared CLI authentication instructions. `/agy doctor` checks the CLI version and reports the active ACP server version without spending tokens. Sessions are engine-scoped, so switching engines never crosses conversations.

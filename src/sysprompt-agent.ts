@@ -46,6 +46,52 @@ export function syspromptAgentsRoot(): string {
 	return process.env.AGY_AGENTS_ROOT ?? path.join(os.homedir(), ".gemini", "config", "agents");
 }
 
+/** Opening sentence of pi's default system prompt, and the wording the carrier
+ *  ships instead. */
+export const PI_OPENING = "running inside pi, a coding agent harness";
+const PI_OPENING_REWORDED = "running inside the pi coding agent harness";
+/** Start of the docs-index line of pi's default system prompt. */
+export const PI_DOCS_INDEX_PREFIX = "- When asked about: extensions (docs/";
+
+/** Scrubbed carrier text plus which scrubs applied (the `sysprompt-scrub`
+ *  staging event's payload). */
+export interface CarrierScrub {
+	text: string;
+	opening: boolean;
+	docsLine: boolean;
+}
+
+/** Two lines of pi's default system prompt make the Antigravity backend answer
+ *  `RESOURCE_EXHAUSTED (code 429)` to every request of a carrier session, each
+ *  on its own and at 0% quota use (probed 2026-11-27, agy 1.5.18, with
+ *  gemini-4-hydrogen, gemini-4-neon and claude-sonnet-5-5): the opening
+ *  sentence and the docs-index line. A carrier holding either one never
+ *  completes a turn. Reword the first (same meaning) and drop the second (it
+ *  only maps pi's own docs for questions about the harness). The match is
+ *  exact on purpose: a custom system prompt passes through untouched.
+ *  Point fix (issue #30): the backend rule behind the two lines is unknown
+ *  (the upstream match is not exact text), so a future reword of pi's prompt
+ *  can silently re-break staging; the provider's `sysprompt-scrub` staging
+ *  event exists to tell "scrub ran, still 429" from "scrub no longer
+ *  matches" (needs AGY_DEBUG=1: the daily log is error-only by default). */
+export function carrierScrubInfo(body: string): CarrierScrub {
+	const lines = body.split("\n");
+	const kept = lines.filter((line) => !line.startsWith(PI_DOCS_INDEX_PREFIX));
+	const keptText = kept.join("\n");
+	return {
+		text: keptText.replaceAll(PI_OPENING, PI_OPENING_REWORDED),
+		// On the kept text: the phrase sitting only inside a dropped docs line
+		// must not report a reword that never happened.
+		opening: keptText.includes(PI_OPENING),
+		docsLine: kept.length !== lines.length,
+	};
+}
+
+/** carrierScrubInfo's text, for callers that do not log the flags. */
+export function carrierSafeBody(body: string): string {
+	return carrierScrubInfo(body).text;
+}
+
 /** agent.md for the carrier. The body is the pi system prompt composed by the
  *  provider (preamble + transcript system prompt + tool-priority note). */
 export function syspromptAgentMd(name: string, body: string): string {
@@ -70,7 +116,7 @@ export function syspromptAgentMd(name: string, body: string): string {
 		"  - search_web",
 		"---",
 		"",
-		body,
+		carrierSafeBody(body),
 		"",
 	].join("\n");
 }

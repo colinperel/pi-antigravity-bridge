@@ -33,6 +33,12 @@ import { SessionStore } from "./sessions.js";
 
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
+const REALM_PROTOCOL_KEY = Symbol.for("pi-antigravity-bridge.realm.protocol");
+// Bump whenever SessionStore's persisted metadata contract changes incompatibly
+// (v3 adds __clearId__ alongside __clearEpoch__ so recreated stores never match
+// stale turn fences).
+const REALM_PROTOCOL_VERSION = 3;
+const LEGACY_ACTIVE_KEY = Symbol.for("pi-antigravity-bridge:active");
 
 export const REALM_UPGRADE_RESTART_MESSAGE =
 	"Antigravity bridge was upgraded in place while an older runtime is still loaded; restart Pi to use the upgraded session store.";
@@ -107,6 +113,7 @@ const SEVERAL_TURNS =
 
 class Realm implements BridgeRealm {
 	readonly [REALM_BRAND] = true;
+	readonly [REALM_PROTOCOL_KEY] = REALM_PROTOCOL_VERSION;
 	#store: SessionStore | undefined;
 	readonly #members = new Set<Member>();
 	#starting: Promise<McpStartResult> | null = null;
@@ -239,7 +246,7 @@ class Realm implements BridgeRealm {
 				onApproval(ticket, payload);
 				return;
 			}
-			this.#server?.approvals.resolve(ticket, { allow: false, reason: `approval gate: ${this.#unattributed()}` });
+			this.#server?.approvals.resolve(ticket, { allow: false, reason: this.#unroutableApproval() });
 		},
 	};
 
@@ -254,6 +261,15 @@ class Realm implements BridgeRealm {
 	#unattributed(): string {
 		const open = [...this.#members].filter((m) => m.bridge && m.port.hasActiveTurn());
 		return open.length > 1 ? SEVERAL_TURNS : NO_TURN;
+	}
+
+	// The deny reaches delegated `agy -p` runs too once they carry the staged
+	// gate dir, so this text is written for that reader, not the provider.
+	#unroutableApproval(): string {
+		const open = [...this.#members].filter((m) => m.bridge && m.port.hasActiveTurn());
+		return open.length > 1
+			? `approval gate: ${SEVERAL_TURNS}`
+			: "approval gate: no antigravity turn is streaming, so this delegated run's mutating tool call cannot reach a pi-side approval and is denied; run the mutating step inside an antigravity turn, or set approvals.gateMode off";
 	}
 
 	#log(event: string, data?: unknown): void {
@@ -296,8 +312,15 @@ function isRealm(value: unknown): value is Realm {
 	return typeof value === "object" && value !== null && Reflect.get(value, REALM_BRAND) === true;
 }
 
-function hasLockedStore(realm: BridgeRealm): boolean {
-	return typeof (realm.store as Partial<SessionStore> | undefined)?.clearNow === "function";
+function hasCompatibleStore(realm: BridgeRealm): boolean {
+	if (Reflect.get(realm, REALM_PROTOCOL_KEY) !== REALM_PROTOCOL_VERSION) return false;
+	const store = realm.store as Partial<SessionStore> | undefined;
+	return (
+		typeof store?.clearNow === "function" &&
+		typeof store?.currentClearEpoch === "function" &&
+		typeof store?.currentFence === "function" &&
+		typeof store?.getChecked === "function"
+	);
 }
 
 /** This realm's bridge runtime, created on first use. Fails closed if an
@@ -306,8 +329,11 @@ function hasLockedStore(realm: BridgeRealm): boolean {
  *  never write sessions.json concurrently or split live realm members. */
 export function bridgeRealm(): BridgeRealm {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
-	if (isRealm(existing)) {
-		if (hasLockedStore(existing)) return existing;
+	if (existing !== undefined) {
+		if (isRealm(existing) && hasCompatibleStore(existing)) return existing;
+		throw new Error(REALM_UPGRADE_RESTART_MESSAGE);
+	}
+	if (Reflect.get(globalThis, LEGACY_ACTIVE_KEY)) {
 		throw new Error(REALM_UPGRADE_RESTART_MESSAGE);
 	}
 	const realm = new Realm();
@@ -319,5 +345,6 @@ export function bridgeRealm(): BridgeRealm {
 export async function __resetRealmForTests(): Promise<void> {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
 	Reflect.deleteProperty(globalThis, REALM_KEY);
+	Reflect.deleteProperty(globalThis, LEGACY_ACTIVE_KEY);
 	if (isRealm(existing)) await existing.dispose();
 }

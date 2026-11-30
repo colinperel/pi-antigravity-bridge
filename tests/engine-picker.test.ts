@@ -16,6 +16,7 @@ import {
 	savedEngineMessage,
 	shouldOfferEnginePicker,
 	showEnginePicker,
+	showStreamJsonWarning,
 	toEngine,
 } from "../src/engine-picker.js";
 
@@ -203,5 +204,120 @@ test("settings action row: value-less, so Enter resolves the menu instead of cyc
 		assert.equal(row.currentValue, engine);
 		assert.match(row.label, /[Ss]witch engine/);
 		assert.match(row.description ?? "", /[Rr]estart/);
+	}
+});
+
+// --- stream-json consent gate (google-antigravity/antigravity-cli#1890) ---
+
+import { saveConfig } from "../src/config.js";
+import {
+	shouldWarnStreamJson,
+	SHOW_STREAM_JSON_WARNING_ITEMS,
+	STREAM_JSON_WARNING_INTRO,
+	streamJsonKeptMessage,
+	streamJsonSavePatch,
+} from "../src/engine-picker.js";
+
+test("warning gate: fires only for an unacknowledged stream-json engine", () => {
+	assert.equal(shouldWarnStreamJson("stream-json", false), true);
+	assert.equal(shouldWarnStreamJson("stream-json", true), false);
+	assert.equal(shouldWarnStreamJson("acp", false), false);
+	assert.equal(shouldWarnStreamJson("acp", true), false);
+});
+
+test("warning gate: switch to acp is the first (recommended) option, keep is explicit", () => {
+	assert.equal(SHOW_STREAM_JSON_WARNING_ITEMS.length, 2);
+	assert.equal(SHOW_STREAM_JSON_WARNING_ITEMS[0]?.value, "acp");
+	assert.match(SHOW_STREAM_JSON_WARNING_ITEMS[0]?.label ?? "", /Switch to ACP/i);
+	assert.match(SHOW_STREAM_JSON_WARNING_ITEMS[0]?.label ?? "", /recommended/i);
+	assert.equal(SHOW_STREAM_JSON_WARNING_ITEMS[1]?.value, "keep");
+	assert.match(SHOW_STREAM_JSON_WARNING_ITEMS[1]?.label ?? "", /Keep stream-json/i);
+});
+
+test("warning gate: intro carries the 4x custom-agent rate, the upstream issue, and the ToS surface", () => {
+	assert.match(STREAM_JSON_WARNING_INTRO, /4×/);
+	assert.match(STREAM_JSON_WARNING_INTRO, /custom-agent quota rate/);
+	assert.match(STREAM_JSON_WARNING_INTRO, /google-antigravity\/antigravity-cli#1890/);
+	assert.match(STREAM_JSON_WARNING_INTRO, /1\.5\.17/);
+	assert.match(STREAM_JSON_WARNING_INTRO, /not a Google-documented integration path/);
+});
+
+test("warning gate: modal resolves keep/acp on enter, undefined on esc", async () => {
+	const capture = (): { ui: unknown; view: () => { handleInput(data: string): void } } => {
+		let captured: { handleInput(data: string): void } | undefined;
+		const ui = {
+			custom: (
+				factory: (host: unknown, theme: unknown, keys: unknown, done: (v: unknown) => void) => unknown,
+			) =>
+				new Promise<unknown>((resolve) => {
+					const done = (value: unknown) => resolve(value);
+					const host = { requestRender() {}, terminal: { rows: 24 } };
+					captured = factory(host, { fg: (_c: string, t: string) => t }, undefined, done) as {
+						handleInput(data: string): void;
+					};
+				}),
+		};
+		return { ui, view: () => captured! };
+	};
+
+	const keep = capture();
+	const keepPick = showStreamJsonWarning(keep.ui as never);
+	await Promise.resolve();
+	keep.view().handleInput("\r"); // first option: switch to acp
+	assert.equal(await keepPick, "acp");
+
+	const keepSecond = capture();
+	const keepSecondPick = showStreamJsonWarning(keepSecond.ui as never);
+	await Promise.resolve();
+	keepSecond.view().handleInput("\x1b[B"); // down arrow
+	keepSecond.view().handleInput("\r"); // keep stream-json
+	assert.equal(await keepSecondPick, "keep");
+
+	const esc = capture();
+	const escPick = showStreamJsonWarning(esc.ui as never);
+	await Promise.resolve();
+	esc.view().handleInput("\x1b");
+	assert.equal(await escPick, undefined);
+});
+
+test("warning gate: acknowledgment round-trips through saveConfig/loadConfig", () => {
+	const p = tmpConfig();
+	try {
+		saveConfig({ engine: "stream-json", streamJsonAcknowledged: true }, p);
+		const file = JSON.parse(fs.readFileSync(p, "utf8")) as { engine?: string; streamJsonAcknowledged?: boolean };
+		assert.equal(file.engine, "stream-json");
+		assert.equal(file.streamJsonAcknowledged, true);
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
+	}
+});
+
+test("warning gate: kept-engine toast restates the cost and the issue", () => {
+	assert.match(streamJsonKeptMessage(), /4×/);
+	assert.match(streamJsonKeptMessage(), /#1890/);
+});
+
+
+test("warning gate: the save patch carries the ack only when the modal ran", () => {
+	// A bare /agy engine acp or a headless stream-json apply must never record
+	// consent the user never gave.
+	assert.deepEqual(streamJsonSavePatch("acp", false), { engine: "acp" });
+	assert.deepEqual(streamJsonSavePatch("stream-json", false), { engine: "stream-json" });
+	assert.deepEqual(streamJsonSavePatch("acp", true), { engine: "acp", streamJsonAcknowledged: true });
+	assert.deepEqual(streamJsonSavePatch("stream-json", true), { engine: "stream-json", streamJsonAcknowledged: true });
+});
+
+test("warning gate: legacy no-engine-key file persists the resolved engine on keep", () => {
+	const p = tmpConfig();
+	try {
+		// Existing install: config file exists WITHOUT an engine key - the
+		// loadConfig legacy rule resolves it to stream-json silently.
+		fs.writeFileSync(p, "{}\n");
+		saveConfig({ streamJsonAcknowledged: true }, p);
+		const file = JSON.parse(fs.readFileSync(p, "utf8")) as { engine?: string; streamJsonAcknowledged?: boolean };
+		assert.equal(file.engine, "stream-json", "saveConfig pins the resolved legacy engine");
+		assert.equal(file.streamJsonAcknowledged, true);
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
 	}
 });

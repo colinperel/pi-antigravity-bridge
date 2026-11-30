@@ -42,6 +42,9 @@ const BRIDGE_MCP_KEY = "pi-antigravity-bridge";
  *  engine's mcpServers registration needs the same header name (the stream
  *  engine gets it via .agents/mcp_config.json; ACP gets it via headers[]). */
 export const TOKEN_HEADER = "x-bridge-token";
+/** Optional per-connection scope header sent by ACP clients so the bridge can
+ *  attribute MCP `tools/list` fetches to the connection that issued them. */
+export const CATALOG_SCOPE_HEADER = "x-bridge-scope";
 const MAX_BODY_BYTES = 1_000_000;
 
 // --- approval gate (docs/TODO.md 2.5) ---------------------------------------
@@ -103,7 +106,7 @@ export interface McpStartResult {
  *  toolResult on the next stream call. Fail-closed: the provider enforces a
  *  480s timeout and rejects when no agy turn is active. */
 export interface McpBridgeDeps {
-	listTools(): Array<{ name: string; description: string; inputSchema: object }>;
+	listTools(ctx?: { scope?: string }): Array<{ name: string; description: string; inputSchema: object }>;
 	onToolCall(
 		callId: string,
 		name: string,
@@ -299,8 +302,8 @@ export async function startMcpServer(
 	const log = opts.log ?? (() => {});
 	const approvalTimeoutMs = opts.approvalTimeoutMs ?? APPROVAL_PARK_TIMEOUT_MS;
 
-	const listHandler = async (surface: McpBridgeDeps) => {
-		const tools = surface.listTools();
+	const listHandler = async (surface: McpBridgeDeps, scope?: string) => {
+		const tools = surface.listTools(scope ? { scope } : undefined);
 		log("list-tools", { count: tools.length });
 		return { tools };
 	};
@@ -339,12 +342,12 @@ export async function startMcpServer(
 		}
 	};
 
-	const makeServer = (surface: McpBridgeDeps, signal: AbortSignal) => {
+	const makeServer = (surface: McpBridgeDeps, signal: AbortSignal, scope?: string) => {
 		const s = new Server(
 			{ name: "pi-antigravity-bridge", version: "1.1.0" },
 			{ capabilities: { tools: {} } },
 		);
-		s.setRequestHandler(ListToolsRequestSchema, () => listHandler(surface));
+		s.setRequestHandler(ListToolsRequestSchema, () => listHandler(surface, scope));
 		s.setRequestHandler(CallToolRequestSchema, (request) => callHandler(surface, request, signal));
 		return s;
 	};
@@ -568,11 +571,13 @@ export async function startMcpServer(
 				res.on("close", () => {
 					if (!res.writableEnded) ac.abort();
 				});
+				const rawScope = req.headers[CATALOG_SCOPE_HEADER];
+				const scope = typeof rawScope === "string" && rawScope.length > 0 ? rawScope : undefined;
 				try {
 					// Stateless: a fresh transport+server per request.
 					const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 					transport.onerror = (e: Error) => log("transport-error", e.message);
-					const server = makeServer(surface, ac.signal);
+					const server = makeServer(surface, ac.signal, scope);
 					await server.connect(transport);
 					await transport.handleRequest(req, res, parsed as object);
 				} catch (e) {

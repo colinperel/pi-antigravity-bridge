@@ -57,8 +57,10 @@ export interface AcpConnectionOptions {
 	onUpdate: (sessionId: string | null, update: unknown) => void;	/** Process exit. Fires exactly once. */
 	onExit: (info: { code: number | null; signal: string | null; stderrTail: string }) => void;
 	/** mcpServers entries for session/new AND session/load (run 6: load takes
-	 *  the same param). Evaluated lazily per call. */
-	mcpServers?: () => AcpMcpServer[];
+	 *  the same param). Evaluated lazily per call with an optional per-registration
+	 *  scope token so the MCP server can attribute tools/list fetches to the exact
+	 *  session registration. */
+	mcpServers?: (scope?: string) => AcpMcpServer[];
 	/** Permission policy for session/request_permission, evaluated per request:
 	 *  "auto" selects the first allow option; "deny" consults the human
 	 *  handler (parking) or fail-closes to the first reject option. Absent =
@@ -225,7 +227,7 @@ export class AcpConnection {
 
 		const rpc = new JsonRpcSession({
 			send: (frame) => this.#write(frame),
-			onRequest: async (method, params) => this.alive ? this.#onServerRequest(method, params) : undefined,
+			onRequest: (method, params) => this.#onServerRequest(method, params),
 			onNotification: (method, params) => this.#onNotification(method, params),
 			onParseError: (line) => this.#opts.log("parse-error", { line }),
 			onOverflow: (detail) => {
@@ -249,9 +251,7 @@ export class AcpConnection {
 		});
 		this.#rpc = rpc;
 
-		child.stdout?.on("data", (chunk: string) => {
-			if (this.alive) rpc.feed(chunk);
-		});
+		child.stdout?.on("data", (chunk: string) => rpc.feed(chunk));
 		child.stderr?.on("data", (chunk: string) => {
 			this.#stderrTail = (this.#stderrTail + chunk).slice(-8192);
 		});
@@ -297,10 +297,10 @@ export class AcpConnection {
 			: SESSION_OP_TIMEOUT_MS;
 	}
 
-	async newSession(cwd: string): Promise<AcpSessionInfo> {
+	async newSession(cwd: string, mcpScope?: string): Promise<AcpSessionInfo> {
 		const result = (await this.guarded(
 			"session/new",
-			{ cwd, mcpServers: this.#mcpServers() },
+			{ cwd, mcpServers: this.#mcpServers(mcpScope) },
 			this.#sessionOpTimeoutMs(),
 		)) as Record<string, unknown>;
 		const sessionId = result.sessionId;
@@ -323,12 +323,17 @@ export class AcpConnection {
 		return true;
 	}
 
+	/** True when this process already holds `sessionId`. */
+	hasSession(sessionId: string): boolean {
+		return this.#heldSessions.has(sessionId);
+	}
+
 	/** Forget a held session after a failure; the next touch reloads it. */
 	dropSession(sessionId: string): void {
 		this.#heldSessions.delete(sessionId);
 	}
 
-	async loadSession(sessionId: string, cwd: string): Promise<void> {
+	async loadSession(sessionId: string, cwd: string, mcpScope?: string): Promise<void> {
 		this.#updateSessionId = sessionId;
 		this.updateSuppression = true;
 		try {
@@ -336,7 +341,7 @@ export class AcpConnection {
 			// suppression flag drops it (never live text).
 			const result = (await this.request(
 				"session/load",
-				{ sessionId, cwd, mcpServers: this.#mcpServers() },
+				{ sessionId, cwd, mcpServers: this.#mcpServers(mcpScope) },
 				this.#sessionOpTimeoutMs(),
 			)) as Record<string, unknown> | undefined;
 			this.lastConfigOptions = result?.configOptions;
@@ -402,7 +407,7 @@ export class AcpConnection {
 	cancel(sessionId: string): void {
 		if (!this.#rpc || !this.alive) throw new Error("ACP connection is not running");
 		this.#rpc.notify("session/cancel", { sessionId });
-		this.#cancelPermissions();
+		for (const cancel of [...this.#permissionPending]) cancel();
 	}
 
 	async closeSession(sessionId: string): Promise<void> {
@@ -483,7 +488,7 @@ export class AcpConnection {
 			}, parkMs);
 			this.#permissionPending.add(settleCancel);
 			Promise.resolve()
-				.then(() => settled ? undefined : handler(params))
+				.then(() => handler(params))
 				.then((picked) => {
 					if (settled) return;
 					const chosen = picked != null ? options.find((o) => o.optionId === picked) : undefined;
@@ -539,9 +544,9 @@ export class AcpConnection {
 		}
 	}
 
-	#mcpServers(): AcpMcpServer[] {
+	#mcpServers(scope?: string): AcpMcpServer[] {
 		try {
-			return this.#opts.mcpServers?.() ?? [];
+			return this.#opts.mcpServers?.(scope) ?? [];
 		} catch {
 			return [];
 		}
@@ -570,7 +575,6 @@ export class AcpConnection {
 		if (this.#killed) return;
 		this.#killed = true;
 		this.abortAll("connection killed");
-		this.#cancelPermissions();
 		const child = this.#child;
 		if (!child || this.#exited) return;
 		this.#opts.log("kill", { pid: child.pid ?? "?" });
@@ -595,14 +599,14 @@ export class AcpConnection {
 	#finish(reason: string, code: number | null = null, signal: NodeJS.Signals | null = null): void {
 		if (this.#exited) return;
 		this.#exited = true;
+		// Pending permission dialogs must not outlive the connection: cancel them
+		// so their replies race the teardown instead of hanging the server.
+		const pendings = [...this.#permissionPending];
+		this.#permissionPending.clear();
+		for (const deny of pendings) deny();
 		this.abortAll(`connection exited: ${reason || "process gone"}`);
-		this.#cancelPermissions();
 		this.#releaseHome();
 		this.#opts.onExit({ code, signal, stderrTail: redactText(this.#stderrTail) });
-	}
-
-	#cancelPermissions(): void {
-		for (const cancel of this.#permissionPending) cancel();
 	}
 
 	#releaseHome(): void {

@@ -1,6 +1,6 @@
 {
   "name": "@estebanforge/pi-antigravity-bridge",
-  "version": "1.15.1",
+  "version": "1.17.2",
   "description": "Gemini provider for Pi on the Antigravity ACP server (official Google ACP) or the stream-json agy CLI. Use antigravity/* models in Pi. Full /model picker support. Models runs Pi's tools. ToS safe to use.",
   "keywords": [
     "pi-package",
@@ -57,6 +57,6 @@
     "@estebanforge/pi-ask-shared": "^0.1.7",
     "@estebanforge/pi-tui-dialogs": "^0.1.3",
     "@modelcontextprotocol/sdk": "^1.31.0",
-    "proper-lockfile": "^4.1.2"
+    "yaml": "^2.9.0"
   }
 }

@@ -11,7 +11,6 @@
 // fallback, and `session/load` resume. See docs/ACP-ADOPTION-PLAN.md section 9.
 
 export type DriverState = "idle" | "starting" | "ready" | "running" | "dead";
-export type TurnCloseReason = "recycle" | "shutdown" | "preempt";
 
 export interface DriverProfile {
 	cwd: string;
@@ -104,7 +103,7 @@ export type DriverActivity =
 			 *  sets it; the provider renders it without any git subprocess. */
 			diff?: { path: string; oldText?: string; newText: string };
 	  }
-	| { type: "tool_error"; stepId?: number; name: string; args?: Record<string, unknown>; message: string; mcpServer?: string; toolCallId?: string }
+	| { type: "tool_error"; stepId?: number; name: string; message: string; mcpServer?: string; toolCallId?: string }
 	| { type: "usage"; usage: AgyUsage }
 	/** Synthetic: injected by the provider when the MCP bridge receives a call
 	 *  (G9). Parks the turn: output is expected to stall while pi executes the
@@ -199,7 +198,5 @@ export interface TurnDriver {
 	kickIdle(): void;
 	set onTurnEnd(fn: ((outcome: TurnOutcome) => void) | undefined);
 	snapshot(): DriverSnapshot;
-	/** Tear down the transport and settle the live turn. Preemption is a
-	 *  deliberate abort, not an unexpected turn failure. */
-	close(reason: TurnCloseReason, cause?: string): Promise<void>;
+	close(reason: "recycle" | "shutdown", cause?: string): Promise<void>;
 }

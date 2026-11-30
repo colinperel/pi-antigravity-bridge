@@ -145,6 +145,12 @@ export interface AgyConfig {
 	 *  on the installed pi. The notice never repeats; /agy patch-cleanup is
 	 *  always available. */
 	patchCleanupNotified?: boolean;
+	/** Consent record for the stream-json warning modal (google-antigravity/
+	 *  antigravity-cli#1890: 4x custom-agent quota rate on agy 1.5.17+, and the
+	 *  engine runs outside Google's sanctioned integration surface). Set when
+	 *  the user explicitly keeps stream-json or switches away; absent/false
+	 *  re-asks on the next TUI start. Never set by headless runs. */
+	streamJsonAcknowledged?: boolean;
 	/** config.json values that were present but unparseable and fell back or
 	 *  failed closed (issue #23). Surfaced by /agy doctor; undefined when
 	 *  every value parsed. Computed per load, never persisted by saveConfig. */
@@ -153,10 +159,13 @@ export interface AgyConfig {
 	 *  Absent = agy's default agent. ACP turns ignore it (no protocol slot). */
 	agent?: string;
 	/** Which pi tools the MCP bridge exposes to agy: "none" (bridge off),
-	 *  "all" (every registered non-builtin tool incl. other Ask* delegations;
+	 *  "all" (every registered non-core-builtin tool incl. other Ask*
+	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair on
+	 *  both engines, and ACP declares the seven default builtins directly;
 	 *  default - users expect the bridge working out of the box, and the
 	 *  "mcp" surface serves an empty catalog on installs without
-	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools + skills bridge only). */
+	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools, pi 1.x builtin MCP and
+	 *  tool_search tools + skills bridge only). */
 	bridgeTools: BridgeTools;
 	/** Extra pi tool names that get the long (120s) synchronous escalation
 	 *  window, in addition to delegation-shaped names (subagent_run,
@@ -543,6 +552,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
 		patchCleanupNotified: file.patchCleanupNotified === true,
+		streamJsonAcknowledged: file.streamJsonAcknowledged === true,
 		parseWarnings: parseWarnings.length > 0 ? parseWarnings : undefined,
 	};
 }

@@ -22,7 +22,7 @@ import {
 	type SimpleStreamOptions,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { ToolRoundTrips, createStreamSimple } from "../src/provider.js";
+import { ToolRoundTrips, createStreamSimple, sessionKey } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
 import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
 
@@ -188,14 +188,18 @@ test("stranded escalated image result redelivers via a new prompt carrying the i
 		// result settles in the registry with its image.
 		rt.stampConversation("conv-1");
 		rt.resolve("call-9", "Read image file [image/png]", false, [IMG]);
+		const store = new SessionStore(tmpStorePath());
+		const key = sessionKey({ cwd: process.cwd() } as unknown as SimpleStreamOptions, process.cwd(), engine);
+		store.set(key, { conversationId: "conv-1", lastStepIdx: 0, lastMessageCount: 0 });
+		await store.flush();
 		const context: TranscriptContext = normalizeContext({
 			systemPrompt: undefined,
 			messages: [{ role: "user", content: "also check the build", timestamp: Date.now() }],
 		});
-		const errors = await collect(makeStreamSimple(driver, rt, engine)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
+		const errors = await collect(makeStreamSimple(driver, rt, engine, store)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
 		assert.equal(errors.length, 0);
 		assert.ok(seen.opts);
-		assert.match(seen.opts.prompt, /you never received this result/);
+		assert.match(seen.opts.prompt, /settled after your turn ended/);
 		assert.deepEqual(seen.opts.images, [IMG]);
 		assert.equal(seen.opts.prompt.includes("pi-bridge-img-"), engine === "stream-json");
 	}
@@ -244,7 +248,7 @@ test("more sweep: an image result stranded mid-turn redelivers with its image on
 	assert.equal(errors2.length, 0, errors2.map((e) => String(e)).join("; "));
 	await pass1;
 	assert.ok(seen.opts);
-	assert.match(seen.opts.prompt, /you never received this result/);
+	assert.match(seen.opts.prompt, /settled after your turn ended/);
 	assert.match(seen.opts.prompt, /pi-bridge-img-.*image-1\.png/s);
 	assert.deepEqual(seen.opts.images, [IMG]);
 });
