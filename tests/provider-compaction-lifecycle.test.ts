@@ -46,7 +46,8 @@ import {
 } from "@earendil-works/pi-ai";
 import {
 	COMPACTION_RESUME_PROMPT,
-	DIGEST_PREAMBLE,
+	FRESH_DIGEST_PREAMBLE,
+	HANDOFF_RESUME_PROMPT,
 	ToolRoundTrips,
 	buildContextDigest,
 	createStreamSimple,
@@ -698,7 +699,7 @@ describe("post-compaction session rotation and handoff", () => {
 						assert.match(requests[1]?.contextBlock?.text ?? "", /Compacted progress up to tool call/);
 						assert.match(requests[1]?.contextBlock?.text ?? "", /3 failures in parser\.test\.ts/);
 					} else {
-						assert.ok(requests[1]?.prompt.includes(DIGEST_PREAMBLE));
+						assert.ok(requests[1]?.prompt.includes(FRESH_DIGEST_PREAMBLE));
 						assert.ok(requests[1]?.prompt.includes("Compacted progress up to tool call"));
 						assert.ok(requests[1]?.prompt.includes("3 failures in parser.test.ts"));
 						assert.ok(requests[1]?.prompt.endsWith(COMPACTION_RESUME_PROMPT));
@@ -710,7 +711,7 @@ describe("post-compaction session rotation and handoff", () => {
 		}
 	});
 
-	test("unbound toolResult tail WITHOUT compaction still errors with 'No user message to send to agy.'", async () => {
+	test("unbound toolResult tail WITHOUT compaction seeds a fresh conversation with the handoff prompt", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-unbound-tail-"));
 		try {
 			const requests: DriverTurnRequest[] = [];
@@ -733,9 +734,15 @@ describe("post-compaction session rotation and handoff", () => {
 					{ cwd: dir, sessionId: "never-bound" } as unknown as SimpleStreamOptions,
 				),
 			);
-			assert.equal(terminal.type, "error");
-			assert.equal(terminal.message.errorMessage, "No user message to send to agy.");
-			assert.equal(requests.length, 0);
+			assert.equal(terminal.type, "done");
+			assert.equal(requests.length, 1);
+			assert.equal(requests[0]?.conversationId, null);
+			// No compaction summary: the takeover prompt, not the compaction one.
+			assert.equal(requests[0]?.prompt, HANDOFF_RESUME_PROMPT);
+			const block = requests[0]?.contextBlock?.text ?? "";
+			assert.ok(block.startsWith(FRESH_DIGEST_PREAMBLE));
+			assert.match(block, /do task/);
+			assert.match(block, /\[tool result: bash\]\nok/);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
@@ -1090,7 +1097,7 @@ describe("issue #33: compaction vs parked turns", () => {
 				if (engine === "acp") {
 					assert.equal(requests[1]?.prompt, COMPACTION_RESUME_PROMPT);
 				} else {
-					assert.ok(requests[1]?.prompt.includes(DIGEST_PREAMBLE));
+					assert.ok(requests[1]?.prompt.includes(FRESH_DIGEST_PREAMBLE));
 					assert.ok(requests[1]?.prompt.endsWith(COMPACTION_RESUME_PROMPT));
 				}
 			} finally {
@@ -1161,7 +1168,7 @@ test.each(["stream-json", "acp"] as const)(`[%s] late tombstone delivery into a 
 		if (engine === "acp") {
 			assert.match(requests[0]?.contextBlock?.text ?? "", /keep SQLite schema v2/, "digest must ship to the fresh conversation");
 		} else {
-			assert.ok(prompt.includes(DIGEST_PREAMBLE));
+			assert.ok(prompt.includes(FRESH_DIGEST_PREAMBLE));
 			assert.ok(prompt.includes("keep SQLite schema v2"));
 		}
 		assert.equal(store.get(key)?.conversationId, "conv-fresh");
@@ -1268,7 +1275,7 @@ test.each(["stream-json", "acp"] as const)(`[%s] bound-session preempt tombstone
 		if (engine === "acp") {
 			assert.match(requests[1]?.contextBlock?.text ?? "", /keep SQLite schema v2/);
 		} else {
-			assert.ok(prompt.includes(DIGEST_PREAMBLE));
+			assert.ok(prompt.includes(FRESH_DIGEST_PREAMBLE));
 			assert.ok(prompt.includes("keep SQLite schema v2"));
 		}
 		assert.equal(store.get(key)?.conversationId, "conv-fresh");
@@ -1455,7 +1462,7 @@ test.each(["stream-json", "acp"] as const)(`[%s] preempted tombstone keeps fresh
 		if (engine === "acp") {
 			assert.match(requests[1]?.contextBlock?.text ?? "", /keep SQLite schema v2/);
 		} else {
-			assert.ok(prompt.includes(DIGEST_PREAMBLE));
+			assert.ok(prompt.includes(FRESH_DIGEST_PREAMBLE));
 			assert.ok(prompt.includes("keep SQLite schema v2"));
 		}
 		assert.equal(store.get(key)?.conversationId, "conv-fresh");
@@ -1674,7 +1681,7 @@ test.each(["stream-json", "acp"] as const)(`[%s] same-conversation redelivery pa
 		if (engine === "acp") {
 			assert.match(requests[2]?.contextBlock?.text ?? "", /keep SQLite schema v2/);
 		} else {
-			assert.ok(prompt.includes(DIGEST_PREAMBLE));
+			assert.ok(prompt.includes(FRESH_DIGEST_PREAMBLE));
 			assert.ok(prompt.includes("keep SQLite schema v2"));
 		}
 		assert.equal(store.get(key)?.conversationId, "conv-fresh");

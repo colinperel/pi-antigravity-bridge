@@ -24,7 +24,7 @@ import {
 	type SimpleStreamOptions,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { DIGEST_PREAMBLE, ToolRoundTrips, createStreamSimple } from "../src/provider.js";
+import { FRESH_DIGEST_PREAMBLE, HANDOFF_RESUME_PROMPT, ToolRoundTrips, createStreamSimple } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
 import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
 
@@ -166,7 +166,7 @@ test("late delivery: incident repro, tool result after park death runs as a new 
 	// The old user message rides the DIGEST (history context), not the
 	// dispatched instruction: the late-delivery framing is the payload, and
 	// the trailing user run stays empty here.
-	assert.ok(seen.opts.prompt.includes(DIGEST_PREAMBLE));
+	assert.ok(seen.opts.prompt.includes(FRESH_DIGEST_PREAMBLE));
 	assert.ok(seen.opts.prompt.includes("peer review wp-plugin"));
 	assert.ok(
 		seen.opts.prompt.indexOf("peer review wp-plugin") < seen.opts.prompt.indexOf("Late tool delivery"),
@@ -176,7 +176,7 @@ test("late delivery: incident repro, tool result after park death runs as a new 
 	assert.deepEqual(rt.deadIds, []);
 });
 
-test("late delivery: tombstone is single-shot, the same context then errors as an empty fresh turn", async () => {
+test("late delivery: tombstone is single-shot, the same context then seeds a fresh handoff turn instead of re-delivering", async () => {
 	const seen: { opts?: DriverTurnRequest } = {};
 	const driver = fakeDriver(seen);
 	const rt = new ToolRoundTrips(driver);
@@ -193,12 +193,17 @@ test("late delivery: tombstone is single-shot, the same context then errors as a
 	assert.equal(errors1.length, 0);
 	assert.ok(seen.opts);
 
-	// Second pass: tombstone consumed, nothing left to send.
+	// Second pass: tombstone consumed, so no second late delivery. The fake
+	// outcome bound no conversation, so the unbound toolResult tail seeds a
+	// fresh conversation from the history instead of the old hard error.
 	seen.opts = undefined;
 	const errors2 = await collect(streamSimple(model, context, options));
-	assert.equal(seen.opts, undefined);
-	assert.equal(errors2.length, 1);
-	assert.equal(errors2[0].errorMessage, "No user message to send to agy.");
+	assert.equal(errors2.length, 0);
+	const second = seen.opts as DriverTurnRequest | undefined;
+	assert.ok(second);
+	assert.equal(second.prompt.includes("Late tool delivery"), false);
+	assert.ok(second.prompt.endsWith(HANDOFF_RESUME_PROMPT));
+	assert.deepEqual(rt.deadIds, []);
 });
 
 test("late delivery: a queued user message rides along with the late result", async () => {

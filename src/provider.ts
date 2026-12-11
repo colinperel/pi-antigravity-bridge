@@ -42,6 +42,7 @@ import { mapAgyToolToNative } from "./native-tools.js";
 import { ACP_MUTATING_TOOLS } from "./native-fileops.js";
 import { toAgyEffort, type AgyModelEntry } from "./models.js";
 import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js";
+import { checkpointMessageEnd, type SessionSyncState } from "./history-sync.js";
 import { SessionStore, type AgySession, type SessionFence, type SessionWriteOptions } from "./sessions.js";
 import { detectQuotaNotice, quotaErrorMessage } from "./quota-notice.js";
 import { redactText } from "./redact.js";
@@ -283,8 +284,38 @@ export const RESUME_PROMPT =
 export const COMPACTION_RESUME_PROMPT =
 	"[The conversation was compacted into a summary and moved to a fresh Antigravity session. Continue the task from the compaction summary and any recent context above without repeating completed actions.]";
 
+/** Synthetic prompt for seeding a fresh agy conversation mid-task when the
+ *  session has no bound conversation and no compaction summary: typically a
+ *  failover from another provider after its tool calls (pi's retry dropped
+ *  the failed attempt, leaving a toolResult or assistant tail). The task
+ *  history ships in the fresh-mode digest; the wording must stress not
+ *  repeating actions, since the other provider's steps already ran. */
+export const HANDOFF_RESUME_PROMPT =
+	"[You are taking over this task mid-way: earlier steps were handled by another model or provider in this pi session, and the session history above is all you have of them. Continue the task from the last completed step without repeating completed actions.]";
+
+/** Synthetic prompt for a resume into a BOUND conversation whose window
+ *  since the watermark holds turns agy did not produce (windowHasForeignTurns):
+ *  e.g. another provider served turns after agy's last one, then failed over
+ *  back mid-task. Those turns ship in the bound digest with this prompt; a
+ *  pure same-provider retry keeps RESUME_PROMPT. */
+export const BOUND_HANDOFF_RESUME_PROMPT =
+	"[You are taking over this task mid-way: after your last turn in this conversation, another model or provider in this pi session handled further steps, shown in the session context above, and the last attempt failed and was discarded. Continue the task from the last completed step without repeating completed actions.]";
+
 export const DIGEST_PREAMBLE =
 	"[The following is context from the broader pi session that this Antigravity turn was not directly spawned for: compaction summaries and turns handled by other providers or pi's own tools. Your own prior turns are already in your conversation history. Use this for continuity only.]";
+
+/** Preamble for a digest built for a FRESH conversation (bound: false): agy
+ *  holds nothing yet, so the digest carries the whole session history,
+ *  including turns earlier Antigravity conversations handled, and the bound
+ *  preamble's "your own prior turns are already in your conversation
+ *  history" would be false. */
+export const FRESH_DIGEST_PREAMBLE =
+	"[The following is the earlier history of the pi session that this new Antigravity conversation has not seen: compaction summaries, user messages, and turns handled by other providers, earlier Antigravity conversations, or pi's own tools. None of it is in your conversation history. Use this for continuity only.]";
+
+/** Digest preamble matching the binding state the digest was built for. */
+export function digestPreamble(bound: boolean): string {
+	return bound ? DIGEST_PREAMBLE : FRESH_DIGEST_PREAMBLE;
+}
 
 // --- pi system prompt (G10) ----------------------------------------------------
 //
@@ -336,14 +367,14 @@ export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
-	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean },
+	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; freshDigest?: boolean },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
 		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${systemPrompt}\n\n${toolNotes(options)}\n\n${SYSTEM_PROMPT_END}`);
 	}
 	if (digest) {
-		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
+		parts.push(`${digestPreamble(!options?.freshDigest)}\n\n${digest}`);
 	}
 	if (prompt) {
 		parts.push(prompt);
@@ -439,6 +470,12 @@ export interface DigestOptions {
 	 *  post-compaction conversation whose transcript ends in a toolResult or
 	 *  assistant message. Default false. Ignored when `end` is set. */
 	includeLast?: boolean;
+	/** When the delta overflows the budget, keep the latest user message (the
+	 *  request an interrupted task serves) ahead of the newest-first fill, and
+	 *  reserve the delta up to half the budget before clamping an undelivered
+	 *  compaction summary. Used by handoff digests, whose takeover prompt points at the history.
+	 *  Default false. */
+	pinLastUser?: boolean;
 	/** Exclusive window end. The trailing user run (issue #24) joins the
 	 *  prompt, so its members must not reappear as digest continuity
 	 *  context; the provider passes the run's start index here. Default:
@@ -477,6 +514,29 @@ export function digestMaxCharsForEngine(engine: string, promptLength: number): n
 	if (engine === "acp") return ACP_DIGEST_MAX_CHARS;
 	const budget = STREAM_JSON_PROMPT_CAP - promptLength - STREAM_JSON_PROMPT_MARGIN;
 	return budget > 0 ? Math.min(DIGEST_MAX_CHARS, budget) : null;
+}
+
+/** Build a digest whose UTF-8 size fits `byteBudget` (stream-json handoff
+ *  digests). The char cap over-reserves for ASCII but not for multibyte
+ *  text, so an over-budget build is rebuilt with the cap scaled by its
+ *  observed bytes per char, then with the UTF-8 worst case (3 bytes per
+ *  UTF-16 unit; the builder may exceed its cap by two hole markers). Returns
+ *  the last build when even that cannot fit, so the caller's byte check
+ *  drops it and holds the watermark. */
+export function fitDigestToBytes(
+	build: (maxChars: number) => DigestResult,
+	maxChars: number,
+	byteBudget: number,
+): DigestResult {
+	let res = build(maxChars);
+	const bytes = Buffer.byteLength(res.text, "utf8");
+	if (bytes <= byteBudget) return res;
+	for (const cap of [Math.floor((maxChars * byteBudget) / bytes), Math.floor((byteBudget - 64) / 3) - 26]) {
+		if (cap <= 0 || cap >= maxChars) continue;
+		res = build(cap);
+		if (Buffer.byteLength(res.text, "utf8") <= byteBudget) return res;
+	}
+	return res;
 }
 
 /** role:timestamp fingerprint of the message a watermark points at (the
@@ -547,12 +607,57 @@ export interface DigestResult {
 	deliveredFrom: number;
 }
 
+/** Provider id of this bridge: assistant turns it produced are in agy's own
+ *  conversation history. */
+const OWN_PROVIDER = "antigravity";
+
+/** First index of the digest's delta window. Two stale-watermark shapes both
+ *  clamp to after the latest compaction: a watermark below it (pre-compaction
+ *  history is dropped or summarized) and a watermark above the transcript
+ *  (the compaction shrank the list under the stored count; without the clamp
+ *  the window would be empty and every post-compaction turn silently
+ *  dropped). Without a compaction, a watermark above the transcript
+ *  (branch/prune without a marker) falls back to the full delta. */
+function digestWindowStart(messages: Message[], watermark: number, compactionIdx: number): number {
+	const start = Math.max(0, Math.floor(watermark));
+	if (compactionIdx >= 0) {
+		return start < compactionIdx + 1 || watermark > messages.length ? compactionIdx + 1 : start;
+	}
+	return watermark > messages.length ? 0 : start;
+}
+
+/** Whether the digest window since `watermark` (through the tail) holds
+ *  turns agy did not produce: another provider's assistant turn, or a user
+ *  message agy never answered (the next assistant message after it is not
+ *  agy's). Tool results need no rule of their own: a result answers an
+ *  assistant tool call in the same window, and pi's retry drops only the
+ *  failed attempt, whose calls never ran. Pure. */
+function windowHasForeignTurns(messages: Message[], watermark: number): boolean {
+	const start = digestWindowStart(messages, watermark, findLastCompactionIdx(messages));
+	for (let i = start; i < messages.length; i++) {
+		const m = messages[i];
+		if (m.role === "assistant" && m.provider !== OWN_PROVIDER) return true;
+		if (m.role === "user") {
+			const answer = messages.slice(i + 1).find((n) => n.role === "assistant");
+			if (answer?.role !== "assistant" || answer.provider !== OWN_PROVIDER) return true;
+		}
+	}
+	return false;
+}
+
+/** Index (into the delta parts) of the latest part rendered from a user
+ *  message, -1 if none. */
+function lastUserPart(messages: Message[], partIdx: readonly number[]): number {
+	for (let k = partIdx.length - 1; k >= 0; k--) if (messages[partIdx[k]].role === "user") return k;
+	return -1;
+}
+
 export function buildContextDigestResult(
 	messages: Message[],
 	watermark: number,
 	opts: DigestOptions = {},
 ): DigestResult {
-	const own = opts.ownProvider ?? "antigravity";
+	const own = opts.ownProvider ?? OWN_PROVIDER;
 	const maxChars = opts.maxChars ?? DIGEST_MAX_CHARS;
 	if (messages.length === 0) {
 		return { text: "", windowStart: 0, windowEnd: 0, deliveredFrom: 0 };
@@ -574,19 +679,8 @@ export function buildContextDigestResult(
 		}
 	}
 
-	// 2. Delta window. Two stale-watermark shapes both clamp to after the
-	//    compaction: a watermark below it (pre-compaction history is dropped
-	//    or summarized) and a watermark above the transcript (the compaction
-	//    shrank the list under the stored count; without the clamp the window
-	//    would be empty and every post-compaction turn silently dropped).
-	//    Without a compaction, a watermark above the transcript (branch/prune
-	//    without a marker) falls back to the full delta.
-	let start = Math.max(0, Math.floor(watermark));
-	if (compactionIdx >= 0) {
-		if (start < compactionIdx + 1 || watermark > messages.length) start = compactionIdx + 1;
-	} else if (watermark > messages.length) {
-		start = 0;
-	}
+	// 2. Delta window (stale-watermark clamps: see digestWindowStart).
+	const start = digestWindowStart(messages, watermark, compactionIdx);
 	const end =
 		opts.end !== undefined
 			? opts.end
@@ -625,15 +719,58 @@ export function buildContextDigestResult(
 	// even the newest single item exceeds the budget, keep its tail slice.
 	const SEP = "\n\n";
 	const MARKER = "[truncated]";
-	if (summaryPart && maxChars > 0 && summaryPart.length > maxChars) {
-		const room = Math.max(0, maxChars - MARKER.length - 1);
+	let delta = deltaParts.join(SEP);
+	// History-carrying handoffs (pinLastUser) serve the newest request: the
+	// summary may not starve it, so the delta keeps up to half the budget
+	// (all of it when smaller) and the summary is clamped to the rest.
+	const summaryCap =
+		opts.pinLastUser && deltaParts.length > 0
+			? maxChars - Math.min(delta.length + SEP.length, Math.floor(maxChars / 2))
+			: maxChars;
+	if (summaryPart && maxChars > 0 && summaryPart.length > summaryCap) {
+		const room = Math.max(0, summaryCap - MARKER.length - 1);
 		summaryPart = `${summaryPart.slice(0, room)}\n${MARKER}`;
 	}
-	let delta = deltaParts.join(SEP);
 	let oldestKept = partIdx.length > 0 ? partIdx[0] : end;
 	if (maxChars > 0) {
 		const budget = Math.max(0, maxChars - (summaryPart ? summaryPart.length + SEP.length : 0));
-		if (delta.length > budget) {
+		const pin = opts.pinLastUser && delta.length > budget ? lastUserPart(messages, partIdx) : -1;
+		if (pin >= 0) {
+			// The latest user message is the request the interrupted task
+			// serves: keep it (head, at most half the budget), then fill the
+			// rest newest-first; every hole is marked.
+			const pinCap = Math.floor(budget / 2);
+			const pinText = deltaParts[pin];
+			const pinned = pinText.length <= pinCap ? pinText : `${pinText.slice(0, Math.max(0, pinCap - MARKER.length - 1))}\n${MARKER}`;
+			const room = Math.max(0, budget - pinned.length - SEP.length - 2 * (MARKER.length + 1));
+			const kept = new Map<number, string>([[pin, pinned]]);
+			const sliced = new Set<number>();
+			let used = 0;
+			let newestOther = -1;
+			for (let i = deltaParts.length - 1; i >= 0; i--) {
+				if (i === pin) continue;
+				if (newestOther < 0) newestOther = i;
+				const cost = deltaParts[i].length + SEP.length;
+				if (used + cost > room) break;
+				kept.set(i, deltaParts[i]);
+				used += cost;
+			}
+			if (kept.size === 1 && newestOther >= 0 && room > 0) {
+				kept.set(newestOther, deltaParts[newestOther].slice(-room));
+				sliced.add(newestOther);
+			}
+			const order = [...kept.keys()].sort((a, b) => a - b);
+			let prev = -1;
+			delta = order
+				.map((i) => {
+					const t = kept.get(i)!;
+					const hole = i !== prev + 1 || sliced.has(i);
+					prev = i;
+					return hole ? `${MARKER}\n${t}` : t;
+				})
+				.join(SEP);
+			oldestKept = partIdx[order[0]];
+		} else if (delta.length > budget) {
 			const kept: string[] = [];
 			let used = 0;
 			oldestKept = end;
@@ -2889,6 +3026,26 @@ async function runTurnDriver(
 		excludedHistoryToolCallIds.size > 0
 			? context.messages.filter((m) => !(m.role === "toolResult" && excludedHistoryToolCallIds.has(m.toolCallId)))
 			: context.messages;
+	const syncExcluded =
+		excludedHistoryToolCallIds.size > 0
+			? new Set(context.messages.filter((m) => m.role === "toolResult" && excludedHistoryToolCallIds.has(m.toolCallId)))
+			: undefined;
+	// A sync record the churn gate latched to digest hands continuity to the
+	// digest flow: its watermark must resume at the boundary sync confirmed
+	// (the checkpoint), not at the zeroed contract's 0, or the next digest turn
+	// re-sends what sync delivered and a bound takeover reads no window.
+	const syncRecordForStore = <R extends Omit<AgySession, "conversationId"> & { conversationId: string }>(rec: R): R => {
+		if (!rec.sync?.digestFallback) return rec;
+		const end = checkpointMessageEnd(context.messages, rec.sync, syncExcluded) ?? 0;
+		if (end === 0) return rec;
+		const summaryIdx = findLastCompactionIdx(context.messages);
+		return {
+			...rec,
+			lastMessageCount: end,
+			digestBoundary: boundaryFingerprint(context.messages[end - 1]),
+			...(summaryIdx >= 0 && summaryIdx < end ? { digestSummaryId: compactionFingerprint(context.messages[summaryIdx]) } : {}),
+		};
+	};
 
 	// Stranded escalated results: done but never delivered — the model ended
 	// its turn instead of polling bridge_poll_result (observed live 2026-10:
@@ -3100,6 +3257,16 @@ async function runTurnDriver(
 	// any. Recorded into stagedAgentByConversation once the outcome binds the
 	// conversation id, so later gate-closed turns pass the same agent.
 	let stagedAgentName: string | undefined;
+	// Replacement conversation an ACP session/load failure created for a
+	// bound foreign resume, which received the fallback's full fresh history.
+	// The settle (and a park) adopt it instead of dropping the binding: the
+	// takeover's forced digest would otherwise be lost to the next turn.
+	let adoptedFallbackConv: string | undefined;
+	// Digest-mode latch the record carries: the churn gate's (kept across
+	// digest turns) or a new one from an over-budget sync takeover, persisted
+	// at the first park and at settle so the next turn stays on the digest
+	// flow instead of rebuilding over the takeover's history.
+	let latchSync: SessionSyncState | undefined = existing?.sync?.digestFallback ? existing.sync : undefined;
 	const active = isContinuation ? deps.driver.reentry() : null;
 	if (active) {
 		handle = active;
@@ -3226,8 +3393,9 @@ async function runTurnDriver(
 		// late. With a bound conversation, agy holds the task history: re-open
 		// it with a synthetic resume prompt instead of the hard error below
 		// (pi does not retry that error; it stalls unattended sessions). The
-		// binding is required: "continue" into a brand-new conversation has no
-		// task to continue. Restricted to the two retry tails: an empty
+		// binding is required here: "continue" into a brand-new conversation
+		// has no task to continue, so unbound tails take freshResume below and
+		// ship the history. Restricted to the two retry tails: an empty
 		// transcript (lastRole undefined) and a user tail both keep their
 		// existing behavior.
 		const hasCompactionSummary = findLastCompactionIdx(context.messages) >= 0;
@@ -3238,23 +3406,70 @@ async function runTurnDriver(
 			!tailHasRejectedDead &&
 			Boolean(existing?.conversationId) &&
 			(lastRole === "toolResult" || lastRole === "assistant");
-		// Post-compaction mid-tool-loop resume: session_compact rotated the old
-		// agy conversation (so existing is null), and pi's compacted transcript
-		// ends in a toolResult or assistant message. Seed a fresh agy
-		// conversation with the compaction summary + trailing messages instead
-		// of failing with the unretryable "No user message" error.
-		const compactionResume =
+		// A bound resume whose window since the trusted watermark holds turns
+		// agy did not produce (another provider served steps after agy's last
+		// turn, then failed over back mid-task): those turns ship in the bound
+		// digest, trailing messages included, under a takeover prompt. A zero
+		// watermark (an untrusted boundary) has no known window and keeps the
+		// plain resume, as does a pure same-provider retry. Sync records zero
+		// the watermark by contract: their confirmed checkpoint bounds the
+		// window instead (see syncTakeover below).
+		const syncHandoffActive =
+			!ephemeral &&
+			config.handoff === "sync" &&
+			(deps.engine ?? config.engine) === "acp" &&
+			!existing?.sync?.digestFallback;
+		const syncCheckpointEnd =
+			resume && watermark === 0 && syncHandoffActive && existing?.sync
+				? checkpointMessageEnd(context.messages, existing.sync, syncExcluded)
+				: undefined;
+		const foreignResume =
+			resume &&
+			(watermark > 0
+				? windowHasForeignTurns(context.messages, watermark)
+				: syncCheckpointEnd !== undefined && windowHasForeignTurns(context.messages, syncCheckpointEnd));
+		// Fresh-conversation resume: the same retry tails with NO bound
+		// conversation. Seed a fresh agy conversation with the fresh-mode digest
+		// including the trailing messages (includeLast) instead of failing with
+		// the unretryable "No user message" error. Two shapes:
+		// - compaction: session_compact rotated the old agy conversation (so
+		//   existing is null) and pi's compacted transcript ends mid-tool-loop;
+		//   the compaction summary leads the digest.
+		// - handoff: the session never bound (or lost its binding), e.g. a
+		//   failover from another provider after its tool calls; the digest
+		//   carries the whole session history from index 0.
+		const freshResume =
 			!ephemeral &&
 			!effectiveUserPrompt &&
 			effectiveImages.length === 0 &&
 			late.length === 0 &&
 			!tailHasRejectedDead &&
 			!existing?.conversationId &&
-			(compactionHandoff || hasCompactionSummary) &&
 			(lastRole === "toolResult" || lastRole === "assistant");
-		const prompt = resume ? RESUME_PROMPT : compactionResume ? COMPACTION_RESUME_PROMPT : effectiveUserPrompt;
-		if (resume) deps.log?.("resume-turn", { conversation: existing?.conversationId }, "error");
+		const compactionResume = freshResume && (compactionHandoff || hasCompactionSummary);
+		// Sync handoff mode owns every takeover (bound or unbound): it rides
+		// the sync coordinator so the settle leaves a confirmed checkpoint and
+		// the next user turn continues instead of rebuilding over (and
+		// re-sending) the takeover's history. A takeover whose sync input
+		// exceeds the outbound frame budget falls back to the (truncating)
+		// digest path and latches the session to digest (syncDigestLatch): a
+		// checkpoint must never claim truncated history.
+		const syncTakeover = syncHandoffActive && (resume || freshResume);
+		const prompt = resume
+			? foreignResume
+				? BOUND_HANDOFF_RESUME_PROMPT
+				: RESUME_PROMPT
+			: compactionResume
+				? COMPACTION_RESUME_PROMPT
+				: freshResume
+					? HANDOFF_RESUME_PROMPT
+					: effectiveUserPrompt;
+		if (resume) deps.log?.("resume-turn", { conversation: existing?.conversationId, foreign: foreignResume }, "error");
+		// Synthetic resumes that carry the history the prompt refers to: the
+		// trailing messages join the digest window (includeLast).
+		const digestIncludesTail = freshResume || foreignResume;
 		if (compactionResume) deps.log?.("compaction-resume-turn", { key, handoff: compactionHandoff }, "info");
+		else if (freshResume) deps.log?.("handoff-resume-turn", { key, tail: lastRole }, "info");
 		// An image-only message (no text) is valid on the ACP engine; only fail
 		// when there is nothing at all to send (no text, no images, no late
 		// tool results to deliver).
@@ -3273,9 +3488,10 @@ async function runTurnDriver(
 		// Late and resume turns re-open the conversation with a synthetic
 		// prompt; the digest would re-send context agy already holds (against a
 		// stale watermark: a failed pass never advances it), so skip it.
-		// Post-compaction handoff / compactionResume always ships the digest
-		// once even if config.digest is false, because the old agy conversation
-		// was rotated and the fresh conversation has no prior history.
+		// Post-compaction handoff / freshResume / foreignResume always ship the
+		// digest once even if config.digest is false: the fresh conversation
+		// has no prior history, and a foreign window is history agy never saw;
+		// the digest is the only carrier of either.
 		const engine = deps.engine ?? config.engine;
 		// A joined run can outgrow the stream-json silent-drop cap on its own
 		// (issue #24): the digest budget used to absorb these bytes. Truncate
@@ -3309,36 +3525,97 @@ async function runTurnDriver(
 		// --- sync handoff mode (opt-in via AGY_HANDOFF=sync, ACP-only) ---
 		// The checkpoint/plan owns continuity instead of the digest: history
 		// ships as a framed resource block, the record persists the zeroed
-		// contract, and the settle bypasses the digest store writes. Legacy
-		// paths (late/strand redelivery, retry-dropped resume, post-compaction
-		// resume) and the churn latch stay on the digest flow.
+		// contract, and the settle bypasses the digest store writes. Late/strand
+		// redelivery and the churn latch stay on the digest flow. Takeovers
+		// (retry-dropped resumes, fresh/compaction seeding) ride sync so they
+		// leave a checkpoint; one whose input exceeds the frame budget takes
+		// the digest path and latches digestFallback instead.
 		// A fresh dispatch of the trailing user run opens a new steering window:
 		// everything up to here is the prompt the turn carries, so mid-park
-		// steers must land strictly after this index. Synthetic prompts (late
-		// strands, resume, compaction seeding) do NOT open one - their context
-		// may still hold undelivered steers.
-		if (!resume && !compactionResume && late.length === 0) {
+		// steers must land strictly after this index. Handoffs that carry the
+		// history (fresh/compaction seeding, a bound foreign window) open one
+		// too: their digest delivered every user message up to here, so a
+		// continuation scanning from an older cursor would re-send them as new
+		// instructions; so does a sync takeover that rebuilds (its block is the
+		// whole transcript), and the sync load-failure swap opens it when it
+		// fires. Other synthetic prompts (late strands, the plain resume) do
+		// NOT open one - their context may still hold undelivered steers.
+		const handoffRuntime = deps.handoffRuntime;
+		const syncTurnRequested = config.handoff === "sync" && engine === "acp";
+		const plannedSync =
+			syncTurnRequested &&
+			!ephemeral &&
+			!isContinuation &&
+			!useSteeredInput &&
+			late.length === 0 &&
+			((!resume && !freshResume) || syncTakeover) &&
+			!redeliveryConversation &&
+			!existing?.sync?.digestFallback
+				? new AcpHistorySync(syncMessages, existing, { isBacklogShape: isBacklogUserShape })
+				: undefined;
+		const syncImages = [...images, ...late.flatMap((l) => l.images ?? [])];
+		// Takeover prompts by destination: a fresh (rebuilt) conversation gets
+		// the seeding wording, a continued one the bound wording.
+		const syncPrompt = (fresh: boolean): string =>
+			!syncTakeover
+				? (userPrompt ?? "")
+				: fresh
+					? compactionHandoff || hasCompactionSummary
+						? COMPACTION_RESUME_PROMPT
+						: windowHasForeignTurns(context.messages, 0)
+							? HANDOFF_RESUME_PROMPT
+							: RESUME_PROMPT
+					: foreignResume
+						? BOUND_HANDOFF_RESUME_PROMPT
+						: RESUME_PROMPT;
+		const syncRequest = (fresh: boolean) => ({
+			prompt:
+				buildFullPrompt(
+					config.systemPrompt && fresh ? getCurrentSystemPrompt(context.messages) || undefined : undefined,
+					"",
+					syncPrompt(fresh),
+					{ codemodeOnly: codemodeNote, acpToolsDirect },
+				) + stageImageNote(syncImages),
+			images: syncImages,
+		});
+		// An agy-only window continued in the bound conversation: agy already
+		// holds every entry past the checkpoint (its own turns and the results
+		// its parks delivered), so the plain resume ships no history block and
+		// the settle's checkpoint claims the window truthfully.
+		const syncAgyHeld = Boolean(plannedSync && syncTakeover && resume && !foreignResume && !plannedSync.freshConversation);
+		let syncDigestLatch = false;
+		if (plannedSync && syncTakeover && !syncAgyHeld) {
+			try {
+				plannedSync.inputFor(syncRequest(plannedSync.freshConversation));
+			} catch (err) {
+				if (err instanceof OutboundFrameBudgetError) syncDigestLatch = true;
+			}
+			if (syncDigestLatch) {
+				deps.log?.(
+					"sync-takeover-digest-latch",
+					{ key, kind: plannedSync.plan.kind, reason: plannedSync.plan.reason, history: plannedSync.plan.history.length },
+					"warn",
+				);
+			}
+		}
+		// Window bounding the digest fallback of an over-budget bound foreign
+		// takeover: the confirmed checkpoint (the sync record's watermark is 0).
+		const digestWatermark = syncDigestLatch && watermark === 0 && syncCheckpointEnd !== undefined ? syncCheckpointEnd : watermark;
+		if (syncDigestLatch) latchSync = { version: 1, epoch: (existing?.sync?.epoch ?? 0) + 1, digestFallback: true };
+		const openSteerWindow = (): void => {
+			if (mainSteerCursorUpdated) return;
 			prevMainSteerCursor = steerCursors.get(key);
 			mainSteerCursorUpdated = true;
 			steerCursors.set(key, {
 				dispatchedAt: messageCount,
 				deliveredThrough: useSteeredInput ? activeSteers[activeSteers.length - 1].index + 1 : 0,
 			});
+		};
+		if (late.length === 0 && (!resume || foreignResume || (plannedSync !== undefined && !syncDigestLatch && plannedSync.freshConversation))) {
+			openSteerWindow();
 		}
-		const handoffRuntime = deps.handoffRuntime;
-		const syncTurnRequested = config.handoff === "sync" && engine === "acp";
-		if (
-			syncTurnRequested &&
-			!ephemeral &&
-			!isContinuation &&
-			!useSteeredInput &&
-			late.length === 0 &&
-			!resume &&
-			!compactionResume &&
-			!redeliveryConversation &&
-			!existing?.sync?.digestFallback
-		) {
-			const turn = new AcpHistorySync(syncMessages, existing, { isBacklogShape: isBacklogUserShape });
+		if (plannedSync && !syncDigestLatch) {
+			const turn = plannedSync;
 			syncTurn = turn;
 			deps.log?.(
 				"sync-plan",
@@ -3360,17 +3637,12 @@ async function runTurnDriver(
 			} else if (turn.plan.kind !== "rebuild") {
 				handoffRuntime?.rebuildStreak.delete(key);
 			}
-			const gateOpen = Boolean(config.systemPrompt) && turn.freshConversation;
-			const sys = gateOpen ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
-			const syncImages = [...images, ...late.flatMap((l) => l.images ?? [])];
 			try {
 				// inputFor hard-fails past the outbound frame budget and the
 				// coordinator calls throw on invariants: both must fail the turn
 				// visibly, not surface as an unhandled rejection.
-				const input = turn.inputFor({
-					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect }) + stageImageNote(syncImages),
-					images: syncImages,
-				});
+				const input: { prompt: string; images?: Array<{ data: string; mimeType: string }>; contextBlock?: { uri: string; text: string } } =
+					syncAgyHeld ? syncRequest(false) : turn.inputFor(syncRequest(turn.freshConversation));
 				turn.bound(key);
 				turn.dispatching();
 				let confirmedSyncConv: string | undefined;
@@ -3397,7 +3669,7 @@ async function runTurnDriver(
 						turn.adoptBinding(sessionId);
 						if (!rotationGuardArmed()) {
 							const rec = turn.record();
-							if (rec.conversationId && store.set(key, { ...rec, conversationId: rec.conversationId }, turnWriteOpts())) {
+							if (rec.conversationId && store.set(key, syncRecordForStore({ ...rec, conversationId: rec.conversationId }), turnWriteOpts())) {
 								recordExpectedStoreConv(rec.conversationId, handle);
 							}
 						}
@@ -3405,12 +3677,12 @@ async function runTurnDriver(
 					onSessionLoadFailed: () => {
 						// session/load died: re-plan as a rebuild and ship the whole
 						// history to a fresh conversation; the gate re-opens there.
-						const fresh = turn.loadFailed({
-							prompt:
-								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect }) +
-								stageImageNote(syncImages),
-							images: syncImages,
-						});
+						const fresh = turn.loadFailed(syncRequest(true));
+						// The swap ships the whole transcript as history (any
+						// shape, the agy-only continue included): every user
+						// message up to here is delivered, so the steering window
+						// opens at this dispatch like other history handoffs.
+						openSteerWindow();
 						// Re-arm the settle: loadFailed invalidated and re-planned
 						// (phase syncing), and the swap prompt below is the turn's
 						// real dispatch — without this the settle finds a
@@ -3443,7 +3715,7 @@ async function runTurnDriver(
 		// A truncated run ships alone: the digest budget is spent, and a
 		// marker-only digest beside a sliced prompt is noise that also breaks
 		// agy's server-side prompt cache.
-		const wantDigest = (config.digest || compactionHandoff || compactionResume) && !runTruncated;
+		const wantDigest = (config.digest || compactionHandoff || freshResume || foreignResume) && !runTruncated;
 		const maxChars = digestMaxCharsForEngine(engine, promptBytes);
 		// Destination conversation for this dispatch: prefer the confirmed
 		// dead-park owner (deadGroupConv) over the originally requested
@@ -3459,18 +3731,29 @@ async function runTurnDriver(
 		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
 		// sees, so the digest must ship with it.
 		const digestSkipsLate = late.length > 0 && requestConversation !== null;
-		const digestRes =
-			!syncTurn &&
-			wantDigest && maxChars !== null && !digestSkipsLate && !resume
-				? buildContextDigestResult(context.messages, watermark, {
-						bound: Boolean(existing?.conversationId),
-						seenSummaryId: existing?.digestSummaryId,
-						maxChars,
-						end: effectiveRunStart,
-						includeLast: compactionResume,
-						excludeToolCallIds: excludedHistoryToolCallIds.size > 0 ? excludedHistoryToolCallIds : undefined,
-					})
-				: undefined;
+		const buildDigest = (cap: number): DigestResult =>
+			buildContextDigestResult(context.messages, digestWatermark, {
+				bound: Boolean(existing?.conversationId),
+				seenSummaryId: existing?.digestSummaryId,
+				maxChars: cap,
+				end: effectiveRunStart,
+				includeLast: digestIncludesTail,
+				pinLastUser: digestIncludesTail,
+				excludeToolCallIds: excludedHistoryToolCallIds.size > 0 ? excludedHistoryToolCallIds : undefined,
+			});
+		const digestBuildable =
+			!syncTurn && wantDigest && maxChars !== null && !digestSkipsLate && (!resume || foreignResume);
+		// A handoff digest (compaction handoff, fresh seeding, bound foreign
+		// window) is the only carrier of history agy never saw: on stream-json
+		// it is fitted to the remaining UTF-8 byte budget (truncated) rather
+		// than dropped wholesale by the byte check below. Ordinary digests keep
+		// the drop-and-hold path.
+		const handoffDigest = compactionHandoff || freshResume || foreignResume;
+		const digestRes = !digestBuildable
+			? undefined
+			: handoffDigest && engine !== "acp"
+				? fitDigestToBytes(buildDigest, maxChars!, STREAM_JSON_PROMPT_CAP - STREAM_JSON_PROMPT_MARGIN - promptBytes)
+				: buildDigest(maxChars!);
 		const digest = digestRes?.text ?? "";
 		// Byte-level fail closed (issue #2): the char budget over-reserves for
 		// ASCII but a multibyte digest can still exceed the remaining byte
@@ -3592,7 +3875,7 @@ async function runTurnDriver(
 			...late.flatMap((l) => l.images ?? []),
 		];
 		const acpFallback =
-			!syncTurn && deps.engine === "acp" && requestConversation && !resume && late.length === 0
+			!syncTurn && deps.engine === "acp" && requestConversation && (!resume || foreignResume) && late.length === 0
 				? (() => {
 						const fbSys = config.systemPrompt
 							? getCurrentSystemPrompt(context.messages) || undefined
@@ -3602,18 +3885,23 @@ async function runTurnDriver(
 									bound: false,
 									maxChars: ACP_DIGEST_MAX_CHARS,
 									end: effectiveRunStart,
-									includeLast: compactionResume,
+									includeLast: digestIncludesTail,
+									pinLastUser: digestIncludesTail,
 									excludeToolCallIds: excludedHistoryToolCallIds.size > 0 ? excludedHistoryToolCallIds : undefined,
 								})
 							: null;
 						// Both features off: the variant would equal the plain prompt.
 						if (!fbSys && !freshDigest?.text) return undefined;
 						return {
-							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect }) + stageImageNote(runImages),
+							// A failed load lands in a conversation holding nothing:
+							// the takeover prompt must not claim agy's own history.
+							prompt:
+								buildFullPrompt(fbSys, "", foreignResume ? HANDOFF_RESUME_PROMPT : deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect }) +
+								stageImageNote(runImages),
 							contextBlock: freshDigest?.text
 								? {
 										uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
-										text: `${DIGEST_PREAMBLE}\n\n${freshDigest.text}`,
+										text: `${FRESH_DIGEST_PREAMBLE}\n\n${freshDigest.text}`,
 									}
 								: undefined,
 						};
@@ -3626,7 +3914,7 @@ async function runTurnDriver(
 		const fullPrompt =
 			(late.length > 0 && !freshLate
 				? buildLateResultPrompt(late, omitCurrentInputForForeignRedelivery ? undefined : deliveredPrompt || undefined)
-				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect }) +
+				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect, freshDigest: !existing?.conversationId }) +
 					(freshLate ? `\n\n${buildLateResultPrompt(late)}` : "")) +
 			stageImageNote(runImages);
 		if (!syncTurn) {
@@ -3645,8 +3933,15 @@ async function runTurnDriver(
 					images: runImages.length > 0 ? runImages : undefined,
 					agent,
 					fallback: acpFallback,
-					onSessionBound: ({ sessionId }) => {
+					onSessionBound: ({ sessionId, fresh }) => {
 						confirmedDigestConv = sessionId;
+						if (foreignResume && acpFallback && fresh && sessionId !== requestConversation) {
+							adoptedFallbackConv = sessionId;
+							// The fallback digest ignores the delivered summary id, so
+							// any compaction summary shipped with it.
+							const summaryIdx = acpFallback.contextBlock ? findLastCompactionIdx(context.messages) : -1;
+							if (summaryIdx >= 0) settleSummaryId = compactionFingerprint(context.messages[summaryIdx]);
+						}
 						if (handle) {
 							const meta = turnDispatchMeta.get(handle.outcome);
 							if (meta) meta.conversationId = sessionId;
@@ -3656,7 +3951,7 @@ async function runTurnDriver(
 					contextBlock: embeddedDigest
 						? {
 								uri: `urn:pi-bridge:context-digest/${messageCount}`,
-								text: `${DIGEST_PREAMBLE}\n\n${embeddedDigest}`,
+								text: `${digestPreamble(Boolean(existing?.conversationId))}\n\n${embeddedDigest}`,
 							}
 						: undefined,
 					signal: options?.signal,
@@ -3751,8 +4046,15 @@ async function runTurnDriver(
 		// recreated a conversation, so the snapshot id is the real one, and
 		// the staged agent must move with the binding or a stream-json resume
 		// re-runs without its carrier-agent profile.
-		if (!ephemeral && !rotationGuardArmed() && !isForeignRedelivery() && (syncTurn || !existing)) {
-			const parkedConv = deps.driver.snapshot().conversationId;
+		if (
+			!ephemeral &&
+			!rotationGuardArmed() &&
+			!isForeignRedelivery() &&
+			(syncTurn || !existing || adoptedFallbackConv || (latchSync && latchSync !== existing?.sync))
+		) {
+			// An adopted load-failure replacement (bound foreign resume) binds
+			// here too: the old id names a conversation agy could not load.
+			const parkedConv = adoptedFallbackConv ?? deps.driver.snapshot().conversationId;
 			if (parkedConv) {
 				if (syncTurn) {
 					// Sync persists the zeroed contract with the adopted binding;
@@ -3763,7 +4065,7 @@ async function runTurnDriver(
 					if (rec.conversationId) {
 						const persisted = store.set(
 							key,
-							{ ...rec, conversationId: rec.conversationId },
+							syncRecordForStore({ ...rec, conversationId: rec.conversationId }),
 							turnWriteOpts(
 								syncTurn.freshConversation
 									? (committed) => {
@@ -3783,6 +4085,7 @@ async function runTurnDriver(
 							lastMessageCount: nextCount,
 							digestBoundary: nextBoundary,
 							digestSummaryId: settleSummaryId,
+							...(latchSync ? { sync: latchSync } : {}),
 						},
 						turnWriteOpts(
 							compactionHandoff
@@ -4329,7 +4632,7 @@ async function runTurnDriver(
 										contextBlock: freshDigest?.text
 											? {
 													uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
-													text: `${DIGEST_PREAMBLE}\n\n${freshDigest.text}`,
+													text: `${FRESH_DIGEST_PREAMBLE}\n\n${freshDigest.text}`,
 												}
 											: undefined,
 									};
@@ -4339,6 +4642,7 @@ async function runTurnDriver(
 						buildFullPrompt(curSysPrompt, curEmbeddedDigest ? "" : curDigestFinal, deliveredSteerPrompt, {
 							codemodeOnly: codemodeNote,
 							acpToolsDirect,
+							freshDigest: !curTargetConv,
 						}) + stageImageNote(steerImages);
 					deps.log?.(
 						"steer-routed-current-destination",
@@ -4378,7 +4682,7 @@ async function runTurnDriver(
 							contextBlock: curEmbeddedDigest
 								? {
 										uri: `urn:pi-bridge:context-digest/${messageCount}`,
-										text: `${DIGEST_PREAMBLE}\n\n${curEmbeddedDigest}`,
+										text: `${digestPreamble(Boolean(curTargetConv))}\n\n${curEmbeddedDigest}`,
 									}
 								: undefined,
 							signal: options?.signal,
@@ -4587,7 +4891,7 @@ async function runTurnDriver(
 			if (record.conversationId && !rotationGuardArmed() && !isForeignRedelivery()) {
 				const persisted = store.set(
 					key,
-					{ ...record, conversationId: record.conversationId },
+					syncRecordForStore({ ...record, conversationId: record.conversationId }),
 					turnWriteOpts(
 						settleSync.freshConversation
 							? (committed) => {
@@ -4613,12 +4917,18 @@ async function runTurnDriver(
 		// its bound id would keep the sysPrompt gate closed. Drop the record:
 		// the next turn resumes from watermark 0 with the gate re-armed (issue
 		// #1). The recreation turn itself is past the gate, so it is the
-		// documented residual; recovery starts on the next turn.
+		// documented residual; recovery starts on the next turn. Exception: an
+		// adopted foreign-resume fallback received the full fresh history, so
+		// an OK outcome persists it below with the delivered boundary.
 		// Never treat an intentional redelivery into a known old conversation as
 		// driver recreation of a newer bound conversation.
 		if (isForeignRedelivery()) {
 			deps.log?.("rotation-binding-deferred", { conversation: outcome.conversationId, key }, "info");
-		} else if (existing?.conversationId && outcome.conversationId !== existing.conversationId) {
+		} else if (
+			existing?.conversationId &&
+			outcome.conversationId !== existing.conversationId &&
+			!(outcome.conversationId === adoptedFallbackConv && outcome.status === "OK" && !outcome.aborted)
+		) {
 			if (!rotationGuardArmed()) {
 				if (store.delete(key, turnWriteOpts())) {
 					stagedAgentByConversation.delete(existing.conversationId);
@@ -4636,10 +4946,10 @@ async function runTurnDriver(
 						lastMessageCount: nextCount,
 						digestBoundary: nextBoundary,
 						digestSummaryId: settleSummaryId,
-						// The churn latch must survive digest turns (store.set
+						// The digest latch must survive digest turns (store.set
 						// replaces the record), or the gate re-opens next turn and
 						// the session alternates rebuild/digest forever.
-						...(existing?.sync?.digestFallback ? { sync: existing.sync } : {}),
+						...(latchSync ? { sync: latchSync } : {}),
 					},
 					turnWriteOpts(
 						compactionHandoff

@@ -251,7 +251,7 @@ test("streamSimple: acp engine ships the digest as a contextBlock, not inline", 
 		assert.equal(seen.opts.contextBlock.uri, "urn:pi-bridge:context-digest/3");
 		// The digest block carries the framing preamble INTO the resource: an
 		// unlabeled blob of other-agent turns is a mild injection surface.
-		assert.ok(seen.opts.contextBlock.text.includes("context from the broader pi session"));
+		assert.ok(seen.opts.contextBlock.text.includes("earlier history of the pi session"));
 		assert.ok(seen.opts.contextBlock.text.includes("claude says hi"));
 		// ...and stays out of the prompt text (no inline preamble).
 		assert.equal(seen.opts.prompt, "current");
@@ -286,7 +286,7 @@ test("streamSimple: stream-json engine keeps the digest inline in the prompt", a
 			{ cwd: process.cwd() } as unknown as SimpleStreamOptions,
 		);
 		for await (const ev of stream) void ev;
-		assert.match(streamSeen.opts?.prompt ?? "", /context from the broader pi session/);
+		assert.match(streamSeen.opts?.prompt ?? "", /earlier history of the pi session/);
 		assert.match(streamSeen.opts?.prompt ?? "", /claude says hi/);
 		assert.equal(streamSeen.opts?.contextBlock, undefined);
 		assert.equal(acpSeen.opts, undefined, "acp driver must not run");
@@ -613,7 +613,7 @@ test("streamSimple: stream-json budgets the prompt in bytes, not chars", () => {
 					]),
 				),
 			);
-			assert.doesNotMatch(seen.opts?.prompt ?? "", /context from the broader pi session/);
+			assert.doesNotMatch(seen.opts?.prompt ?? "", /earlier history of the pi session/);
 			// The over-cap run is hard-sliced with a visible marker (issue #24
 			// prompt guard) instead of shipping a silently dropped turn.
 			const delivered = seen.opts?.prompt ?? "";
@@ -657,7 +657,7 @@ test("streamSimple: stream-json skips the digest when its own bytes blow the bud
 					]),
 				),
 			);
-			assert.doesNotMatch(seen.opts?.prompt ?? "", /context from the broader pi session/);
+			assert.doesNotMatch(seen.opts?.prompt ?? "", /earlier history of the pi session/);
 		} finally {
 			delete process.env.AGY_ENGINE;
 			delete process.env.AGY_DIGEST;

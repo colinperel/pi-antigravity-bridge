@@ -1,6 +1,7 @@
 import type { Message } from "@earendil-works/pi-ai";
 import {
 	historyCheckpoint,
+	projectHistory,
 	matchesCheckpoint,
 	semanticMessageHash,
 	serializeHistory,
@@ -129,6 +130,22 @@ export function reconcileCheckpoint(projection: HistoryProjection, state?: Sessi
 	const entry = projection.entries[base.entryCount];
 	if (entry?.role !== "assistant" || entry.hash !== expected) return base;
 	return historyCheckpoint(projection, base.entryCount + 1);
+}
+
+/** Message index just past the confirmed checkpoint (the first message agy
+ *  has not seen), or undefined when the checkpoint does not reconcile with
+ *  the transcript. Sync records zero the digest watermark by contract, so
+ *  this is their delivery boundary. `excluded` mirrors the messages the sync
+ *  projection leaves out; the index stays relative to `messages`. */
+export function checkpointMessageEnd(
+	messages: readonly Message[],
+	state?: SessionSyncState,
+	excluded?: ReadonlySet<Message>,
+): number | undefined {
+	const projection = projectHistory(messages, excluded);
+	const checkpoint = reconcileCheckpoint(projection, state);
+	if (!checkpoint) return;
+	return checkpoint.entryCount === 0 ? 0 : projection.entries[checkpoint.entryCount - 1]!.sourceIndex + 1;
 }
 
 function entryText(entry: HistoryEntry): string {

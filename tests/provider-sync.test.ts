@@ -26,7 +26,14 @@ import {
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
-import { ToolRoundTrips, createStreamSimple } from "../src/provider.js";
+import {
+	BOUND_HANDOFF_RESUME_PROMPT,
+	COMPACTION_RESUME_PROMPT,
+	HANDOFF_RESUME_PROMPT,
+	RESUME_PROMPT,
+	ToolRoundTrips,
+	createStreamSimple,
+} from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
 import type { StreamDriver, DriverTurnRequest } from "../src/driver.js";
 import type { DriverActivity, TurnHandle, TurnOutcome } from "../src/driver-types.js";
@@ -440,6 +447,398 @@ test("an over-sized current prompt fails the dispatch with the budget refusal", 
 			assert.ok(terr && (terr.data as { reason?: string })?.reason === "dispatch-failed", "the dispatch failure logged");
 			assert.ok(String((terr.data as { error?: string })?.error).includes("outbound frame budget"), "the refusal names the budget");
 			assert.ok(!h.requests.length, "the oversized frame never reached the driver");
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+// --- Sync-mode takeover lifecycles (review rounds 2-3) ----------------------
+// Every retry-dropped takeover in sync mode (a toolResult/assistant tail with
+// no user input) must leave the record consistent for the NEXT user turn:
+// either a sync checkpoint covering what agy actually received, or - when the
+// sync input would exceed the outbound frame budget - a digestFallback latch
+// with a digest watermark. Each test runs the takeover and the follow-up user
+// turn together and checks the follow-up neither rebuilds nor re-sends.
+
+const KEY = "sid:s-1@acp";
+const HISTORY_URI = "urn:pi-bridge:history:v1";
+const BIG = "x".repeat(3_200_000); // past the 3 MiB outbound frame budget
+
+function foreignCall(text: string, callId: string, ts: number): Message {
+	return {
+		role: "assistant",
+		content: [
+			{ type: "text", text },
+			{ type: "toolCall", id: callId, name: "bash", arguments: { command: "npm test" } },
+		],
+		provider: "google-ai-ultra",
+		api: "google-generative-ai",
+		model: "gemini-4-neon",
+		usage: zeroUsage(),
+		stopReason: "toolUse",
+		timestamp: ts,
+	} as unknown as Message;
+}
+
+function ownCall(callId: string, ts: number): Message {
+	return { ...foreignCall("checking", callId, ts), provider: "antigravity", api: "agy-bridge", model: model.id } as unknown as Message;
+}
+
+function bashResult(callId: string, text: string, ts: number): Message {
+	return { role: "toolResult", toolCallId: callId, toolName: "bash", content: [{ type: "text", text }], isError: false, timestamp: ts } as Message;
+}
+
+/** A turn that answers `text` (streamed, so pi's echo absorbs into the
+ *  checkpoint) in `conv`. */
+function answers(conv: string, text: string, extra: Partial<TurnScript> = {}): TurnScript {
+	return { conversationId: conv, response: text, activities: [{ type: "text", delta: text } as DriverActivity], ...extra };
+}
+
+async function storeRecord(h: Harness): Promise<{ conversationId?: string; lastMessageCount?: number; sync?: { checkpoint?: { entryCount: number }; digestFallback?: boolean; invalidReason?: string } }> {
+	return (await readRecord(h)) as never;
+}
+
+const block = (req: DriverTurnRequest | undefined): { uri: string; text: string } | undefined =>
+	req?.contextBlock as { uri: string; text: string } | undefined;
+
+/** Follow-up user turn after a takeover: same conversation, nothing re-sent. */
+async function assertFollowUpContinues(h: Harness, transcript: Message[], conv: string, takeoverReply: string, stale: string[]): Promise<void> {
+	const before = h.requests.length;
+	await runTurn(h, [...transcript, ownTurn(takeoverReply, 100), user("now update the changelog", 101)]);
+	assert.equal(h.requests.length, before + 1, "the follow-up reached the driver");
+	const next = h.requests[before]!;
+	assert.equal(next.conversationId, conv, "the follow-up continues the takeover's conversation");
+	assert.ok(promptText(next).includes("now update the changelog"));
+	for (const text of stale) assert.ok(!(block(next)?.text ?? "").includes(text), `the follow-up does not re-send ${text.slice(0, 30)}`);
+	assert.ok(!(block(next)?.text ?? "").includes(BIG.slice(0, 1000)), "the follow-up does not re-send the large result");
+	const plans = h.logs.filter((l) => l.event === "sync-plan");
+	if (!(await storeRecord(h)).sync?.digestFallback && plans.length > 0) {
+		assert.equal((plans.at(-1)!.data as { kind: string }).kind, "continue", "the follow-up continues the checkpoint");
+	}
+}
+
+test("sync takeover (unbound fresh): the history rides a sync rebuild and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "suite fixed"), answers("conv-1", "changelog updated")]);
+		try {
+			const tail = [user("fix the failing parser tests", 1), foreignCall("running the suite", "call-g1", 2), bashResult("call-g1", "3 failures in parser.test.ts", 3)];
+			await runTurn(h, tail);
+			const takeover = h.requests[0]!;
+			assert.equal(takeover.conversationId, null);
+			assert.ok(promptText(takeover).includes(HANDOFF_RESUME_PROMPT));
+			assert.equal(block(takeover)?.uri, HISTORY_URI, "the history rides the sync block");
+			assert.ok(block(takeover)!.text.includes("3 failures in parser.test.ts"));
+			const rec = await storeRecord(h);
+			assert.equal(rec.conversationId, "conv-1");
+			assert.equal(rec.sync?.checkpoint?.entryCount, tail.length, "the checkpoint covers the delivered history");
+			await assertFollowUpContinues(h, tail, "conv-1", "suite fixed", ["fix the failing parser tests", "3 failures in parser.test.ts"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (unbound fresh, history past the frame budget): the digest fallback latches and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "suite fixed"), answers("conv-1", "changelog updated")]);
+		try {
+			const tail = [
+				user("fix the failing parser tests", 1),
+				foreignCall("dumping the log", "call-g0", 2),
+				bashResult("call-g0", BIG, 3),
+				foreignCall("running the suite", "call-g1", 4),
+				bashResult("call-g1", "3 failures in parser.test.ts", 5),
+			];
+			await runTurn(h, tail);
+			assert.equal(h.requests.length, 1, "the takeover dispatched");
+			const takeover = h.requests[0]!;
+			assert.ok(promptText(takeover).includes(HANDOFF_RESUME_PROMPT));
+			assert.ok(block(takeover)?.uri.startsWith("urn:pi-bridge:context-digest/"), "the truncating digest carries the history");
+			assert.ok(block(takeover)!.text.includes("3 failures in parser.test.ts"));
+			const rec = await storeRecord(h);
+			assert.equal(rec.conversationId, "conv-1");
+			assert.equal(rec.sync?.digestFallback, true, "the session latches to digest");
+			assert.equal(rec.sync?.checkpoint, undefined, "no checkpoint claims the truncated history");
+			assert.equal(rec.lastMessageCount, tail.length, "the digest watermark covers the takeover");
+			await assertFollowUpContinues(h, tail, "conv-1", "suite fixed", ["fix the failing parser tests", "3 failures in parser.test.ts"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (unbound after compaction): the summary rides a sync rebuild and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "loader migrated"), answers("conv-1", "changelog updated")]);
+		try {
+			const tail = [
+				user("The conversation history before this point was compacted into the following summary:\n\n<summary>\nscaffolded the loader\n</summary>", 1),
+				user("now migrate the config loader", 2),
+				foreignCall("reading the loader", "call-m1", 3),
+				bashResult("call-m1", "loader.ts: 212 lines", 4),
+			];
+			await runTurn(h, tail);
+			const takeover = h.requests[0]!;
+			assert.equal(takeover.conversationId, null);
+			assert.ok(promptText(takeover).includes(COMPACTION_RESUME_PROMPT));
+			assert.equal(block(takeover)?.uri, HISTORY_URI);
+			assert.ok(block(takeover)!.text.includes("scaffolded the loader"));
+			assert.ok(block(takeover)!.text.includes("loader.ts: 212 lines"));
+			assert.equal((await storeRecord(h)).sync?.checkpoint?.entryCount, tail.length);
+			await assertFollowUpContinues(h, tail, "conv-1", "loader migrated", ["scaffolded the loader", "now migrate the config loader"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+const bind = [user("set up the parser", 1)];
+const foreignTail = [
+	...bind,
+	ownTurn("parser scaffolded", 2),
+	foreignUser("now fix the failing parser tests", 3),
+	foreignCall("running the suite", "call-g1", 4),
+	bashResult("call-g1", "3 failures in parser.test.ts", 5),
+];
+
+test("sync takeover (bound foreign): the delta rides the bound conversation and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "parser scaffolded"), answers("conv-1", "suite fixed"), answers("conv-1", "changelog updated")]);
+		try {
+			await runTurn(h, bind);
+			await runTurn(h, foreignTail);
+			const takeover = h.requests[1]!;
+			assert.equal(takeover.conversationId, "conv-1", "the bound conversation re-opens");
+			assert.ok(promptText(takeover).includes(BOUND_HANDOFF_RESUME_PROMPT), "the takeover prompt, not the plain resume");
+			assert.equal(block(takeover)?.uri, HISTORY_URI, "the delta rides the sync history block");
+			assert.ok(block(takeover)!.text.includes("now fix the failing parser tests"), "the foreign request ships");
+			assert.ok(block(takeover)!.text.includes("3 failures in parser.test.ts"), "the foreign result ships");
+			assert.ok(!block(takeover)!.text.includes("set up the parser"), "checkpoint-covered history stays out");
+			const rec = await storeRecord(h);
+			assert.equal(rec.lastMessageCount, 0, "the zeroed persist contract");
+			assert.equal(rec.sync?.checkpoint?.entryCount, foreignTail.length, "the checkpoint advances over the delivered delta");
+			await assertFollowUpContinues(h, foreignTail, "conv-1", "suite fixed", ["now fix the failing parser tests", "3 failures in parser.test.ts"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (bound foreign, delta past the frame budget): a bound digest from the checkpoint latches and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "parser scaffolded"), answers("conv-1", "suite fixed"), answers("conv-1", "changelog updated")]);
+		try {
+			await runTurn(h, bind);
+			const tail = [...foreignTail.slice(0, 4), bashResult("call-g1", BIG, 5)];
+			await runTurn(h, tail);
+			assert.equal(h.requests.length, 2, "the takeover dispatched");
+			const takeover = h.requests[1]!;
+			assert.equal(takeover.conversationId, "conv-1");
+			assert.ok(promptText(takeover).includes(BOUND_HANDOFF_RESUME_PROMPT));
+			assert.ok(block(takeover)?.uri.startsWith("urn:pi-bridge:context-digest/"), "a bound digest carries the delta");
+			assert.ok(block(takeover)!.text.includes("now fix the failing parser tests"));
+			assert.ok(!block(takeover)!.text.includes("set up the parser"), "the window starts at the checkpoint");
+			const rec = await storeRecord(h);
+			assert.equal(rec.sync?.digestFallback, true);
+			assert.equal(rec.lastMessageCount, tail.length);
+			await assertFollowUpContinues(h, tail, "conv-1", "suite fixed", ["now fix the failing parser tests"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (bound agy-only): the plain resume ships nothing, the checkpoint advances, and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "parser scaffolded"), answers("conv-1", "two of three fixed"), answers("conv-1", "changelog updated")]);
+		try {
+			await runTurn(h, bind);
+			// Assistant tail: a toolResult tail answering agy's own call is a
+			// continuation, not a resume (same shape as the digest-mode pin).
+			const tail = [...bind, ownTurn("parser scaffolded", 2), user("now fix the parser tests", 3), ownCall("call-a1", 4), bashResult("call-a1", "3 failures in parser.test.ts", 5), ownTurn("one fixed", 6)];
+			await runTurn(h, tail);
+			const takeover = h.requests[1]!;
+			assert.equal(takeover.conversationId, "conv-1");
+			assert.equal(takeover.prompt, RESUME_PROMPT);
+			assert.equal(takeover.contextBlock, undefined);
+			const rec = await storeRecord(h);
+			// The bridge's own call result is excluded from the sync projection,
+			// so the checkpoint counts one entry fewer than the transcript.
+			assert.equal(rec.sync?.checkpoint?.entryCount, tail.length - 1, "agy holds the window: the checkpoint claims it");
+			await assertFollowUpContinues(h, tail, "conv-1", "two of three fixed", ["3 failures in parser.test.ts"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (bound agy-only, invalidated state): the takeover rebuilds once and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "parser scaffolded"), answers("conv-2", "two of three fixed"), answers("conv-2", "changelog updated")]);
+		try {
+			await runTurn(h, bind);
+			const rec0 = await storeRecord(h);
+			h.store.set(KEY, { ...(rec0 as object), sync: { ...(rec0.sync as object), version: 1, epoch: 1, invalidReason: "unconfirmed-turn" } } as never);
+			const tail = [...bind, ownTurn("parser scaffolded", 2), user("now fix the parser tests", 3), ownCall("call-a1", 4), bashResult("call-a1", "3 failures in parser.test.ts", 5), ownTurn("one fixed", 6)];
+			await runTurn(h, tail);
+			const takeover = h.requests[1]!;
+			assert.equal(takeover.conversationId, null, "the invalidated session rebuilds now, not on the follow-up");
+			assert.ok(promptText(takeover).includes(RESUME_PROMPT), "agy-only history keeps the resume wording");
+			assert.equal(block(takeover)?.uri, HISTORY_URI);
+			assert.equal((await storeRecord(h)).sync?.checkpoint?.entryCount, tail.length - 1);
+			await assertFollowUpContinues(h, tail, "conv-2", "two of three fixed", ["set up the parser", "3 failures in parser.test.ts"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (load-failure swap): the replacement conversation is adopted with the full history and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "parser scaffolded"), answers("conv-2", "suite fixed", { fireLoadFail: true }), answers("conv-2", "changelog updated")]);
+		try {
+			await runTurn(h, bind);
+			await runTurn(h, foreignTail);
+			assert.equal(h.requests[1]!.conversationId, "conv-1", "the takeover asked for the bound conversation");
+			const rec = await storeRecord(h);
+			assert.equal(rec.conversationId, "conv-2", "the replacement is adopted");
+			assert.equal(rec.sync?.checkpoint?.entryCount, foreignTail.length);
+			assert.equal(rec.sync?.invalidReason, undefined);
+			await assertFollowUpContinues(h, foreignTail, "conv-2", "suite fixed", ["set up the parser", "now fix the failing parser tests"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (non-reconciling checkpoint): the takeover rebuilds with the takeover wording and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "parser scaffolded"), answers("conv-2", "suite fixed"), answers("conv-2", "changelog updated")]);
+		try {
+			await runTurn(h, bind);
+			// The prefix moved under the checkpoint (a context hook rewrote it).
+			const tail = [user("set up the parser (rewritten)", 1), ...foreignTail.slice(1)];
+			await runTurn(h, tail);
+			const takeover = h.requests[1]!;
+			assert.equal(takeover.conversationId, null, "a changed prefix rebuilds");
+			assert.ok(promptText(takeover).includes(HANDOFF_RESUME_PROMPT));
+			assert.ok(block(takeover)!.text.includes("now fix the failing parser tests"));
+			assert.equal((await storeRecord(h)).sync?.checkpoint?.entryCount, tail.length);
+			await assertFollowUpContinues(h, tail, "conv-2", "suite fixed", ["set up the parser", "now fix the failing parser tests"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("sync takeover (digestFallback latch): the digest flow ships the foreign window, the latch survives, and the follow-up continues", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness([answers("conv-1", "suite fixed"), answers("conv-1", "changelog updated")]);
+		try {
+			h.store.set(KEY, {
+				conversationId: "conv-1",
+				lastStepIdx: -1,
+				lastMessageCount: 2,
+				digestBoundary: "assistant:2",
+				sync: { version: 1, epoch: 3, digestFallback: true },
+			} as never);
+			await runTurn(h, foreignTail);
+			const takeover = h.requests[0]!;
+			assert.equal(takeover.conversationId, "conv-1");
+			assert.ok(promptText(takeover).includes(BOUND_HANDOFF_RESUME_PROMPT));
+			assert.ok(block(takeover)?.uri.startsWith("urn:pi-bridge:context-digest/"));
+			assert.ok(block(takeover)!.text.includes("now fix the failing parser tests"));
+			const rec = await storeRecord(h);
+			assert.equal(rec.sync?.digestFallback, true, "the latch survives the takeover");
+			assert.equal(rec.lastMessageCount, foreignTail.length);
+			await assertFollowUpContinues(h, foreignTail, "conv-1", "suite fixed", ["now fix the failing parser tests"]);
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+// --- Churn-gate latch after a sync delivery (review round 4) ----------------
+// The third consecutive changed-prefix rebuild latches digestFallback while it
+// still delivers through sync. The record it writes must carry the digest
+// watermark at the boundary sync confirmed, not the zeroed contract's 0, or
+// the next digest-flow call re-sends delivered history (normal turn) or reads
+// no window at all (foreign takeover). Each pass rewrites the root request
+// (a context hook changing the prefix) to drive the real churn gate.
+
+async function churnLatchedTakeover(h: Harness): Promise<Message[]> {
+	const root = (n: number) => user(`set up the parser (rev ${n})`, 1);
+	await runTurn(h, [root(0)]);
+	await runTurn(h, [root(1), ownTurn("parser scaffolded", 2), user("add a lexer", 3)]);
+	await runTurn(h, [root(2), ownTurn("parser scaffolded", 2), user("add a lexer", 3), ownTurn("lexer added", 4), user("add tests", 5)]);
+	const tail = [
+		root(3),
+		ownTurn("parser scaffolded", 2),
+		user("add a lexer", 3),
+		ownTurn("lexer added", 4),
+		user("add tests", 5),
+		ownTurn("tests added", 6),
+		foreignUser("now fix the failing parser tests", 7),
+		foreignCall("running the suite", "call-g1", 8),
+		bashResult("call-g1", "OLD-RESULT 3 failures", 9),
+	];
+	await runTurn(h, tail);
+	assert.ok(h.logs.some((l) => l.event === "sync-churn-fallback"), "the third changed-prefix rebuild latched the churn gate");
+	const takeover = h.requests[3]!;
+	assert.equal(block(takeover)?.uri, HISTORY_URI, "the latching takeover still delivered through sync");
+	assert.ok(block(takeover)!.text.includes("OLD-RESULT 3 failures"));
+	const rec = await storeRecord(h);
+	assert.equal(rec.sync?.digestFallback, true);
+	assert.equal(rec.lastMessageCount, tail.length, "the digest watermark resumes at the delivered boundary");
+	return tail;
+}
+
+const churnScripts = (): TurnScript[] => [
+	answers("conv-1", "parser scaffolded"),
+	answers("conv-2", "lexer added"),
+	answers("conv-3", "tests added"),
+	answers("conv-4", "suite fixed"),
+	answers("conv-4", "next done"),
+];
+
+test("churn latch after a sync takeover: a normal follow-up does not re-send the delivered result", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness(churnScripts());
+		try {
+			const tail = await churnLatchedTakeover(h);
+			await runTurn(h, [...tail, ownTurn("suite fixed", 10), user("now update the changelog", 11)]);
+			assert.equal(h.requests.length, 5);
+			const next = h.requests[4]!;
+			assert.equal(next.conversationId, "conv-4");
+			assert.ok(promptText(next).includes("now update the changelog"));
+			assert.ok(!(block(next)?.text ?? "").includes("OLD-RESULT"), "the delivered foreign result is not re-sent");
+			assert.ok(!(block(next)?.text ?? "").includes("now fix the failing parser tests"));
+		} finally {
+			cleanup(h);
+		}
+	});
+});
+
+test("churn latch after a sync takeover: a second foreign takeover ships only its new window", async () => {
+	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
+		const h = harness(churnScripts());
+		try {
+			const tail = await churnLatchedTakeover(h);
+			const second = [
+				...tail,
+				ownTurn("suite fixed", 10),
+				foreignUser("now run the linter", 11),
+				foreignCall("linting", "call-g2", 12),
+				bashResult("call-g2", "NEW-RESULT 2 lint errors", 13),
+			];
+			await runTurn(h, second);
+			assert.equal(h.requests.length, 5);
+			const takeover = h.requests[4]!;
+			assert.equal(takeover.conversationId, "conv-4");
+			assert.ok(promptText(takeover).includes(BOUND_HANDOFF_RESUME_PROMPT), "a foreign takeover, not the plain resume");
+			assert.ok(block(takeover)?.text.includes("NEW-RESULT 2 lint errors"), "the new foreign result ships");
+			assert.ok(!block(takeover)!.text.includes("OLD-RESULT"), "the delivered window is not re-sent");
 		} finally {
 			cleanup(h);
 		}
