@@ -19,21 +19,23 @@ npm run check:compat  # typecheck + test against each older pinned Pi release (n
 
 ### Pi version compatibility
 
-The root lockfile pins the primary Pi release (`@earendil-works/pi-*` 1.9.1). The peer range stays `^1.5.1`; each `compat/pi-<version>/` directory pins an older release the suite must keep passing (currently 1.6.1, the version upstream's monorepo lockfile resolves). `npm run check:compat` (or `bash scripts/check-pi-compat.sh compat/pi-1.6.1`) runs `npm ci` from that directory's lockfile in a temp dir, copies the sources beside it (Node and Vite resolve from real paths, so symlinks would load the root install), and runs `tsc --noEmit` and `vitest run`. Your `node_modules` is untouched.
+The root lockfile pins the primary Pi release (`@earendil-works/pi-*` 1.10.0). The peer range stays `^1.5.1`; each `compat/pi-<version>/` directory pins an older release the suite must keep passing (currently 1.9.1, the previous primary, and 1.6.1, the version upstream's monorepo lockfile resolves). `npm run check:compat` (or `bash scripts/check-pi-compat.sh compat/pi-1.9.1`) runs `npm ci` from that directory's lockfile in a temp dir, copies the sources beside it (Node and Vite resolve from real paths, so symlinks would load the root install), and runs `tsc --noEmit` and `vitest run`. Your `node_modules` is untouched.
 
-A compat manifest must equal the root `package.json` dependencies except the Pi pins; the script refuses a drifted one. After changing dependencies, regenerate it:
+A compat manifest must equal the root `package.json` dependencies except the Pi pins; the script refuses a drifted one. After changing dependencies, regenerate each compat directory (shown for 1.9.1; repeat with `v` and the path set to 1.6.1):
 
 ```bash
 node -e '
-const r = require("./package.json"), v = "1.6.1";
+const r = require("./package.json"), v = "1.9.1";
 const dev = { ...r.devDependencies };
 for (const k of Object.keys(dev)) if (k.startsWith("@earendil-works/pi-")) dev[k] = v;
 const p = { name: `pi-antigravity-bridge-compat-pi-${v}`, private: true, type: "module",
   description: `Pi ${v} compatibility install for scripts/check-pi-compat.sh; not a package.`,
   dependencies: r.dependencies, devDependencies: dev };
 require("fs").writeFileSync(`compat/pi-${v}/package.json`, JSON.stringify(p, null, 2) + "\n");'
-(cd compat/pi-1.6.1 && npm install --package-lock-only --ignore-scripts)
+(cd compat/pi-1.9.1 && npm install --package-lock-only --ignore-scripts)
 ```
+
+When the primary moves to a new Pi release, keep the old primary as a compat directory: copy the old root `package-lock.json` into `compat/pi-<old>/` before running the commands above, so the regenerated lockfile keeps the exact tree the root resolved.
 
 ### Packaging
 
