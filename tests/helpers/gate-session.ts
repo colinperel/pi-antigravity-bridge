@@ -48,6 +48,7 @@ export interface GateSession {
 	 *  cwd) only with `opts.resumedElsewhere`. */
 	sessionCwd: string;
 	providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
+	doctor: () => Promise<string>;
 	shutdown: () => Promise<void>;
 }
 
@@ -94,7 +95,11 @@ export async function startSession(
 	const tools = new Map<string, AnyToolDefinition>();
 	const handlers: Record<string, Handler[]> = {};
 	let providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
+	let agyCommand: Handler | undefined;
 	const pi = nooped({
+		registerCommand: (name: string, command: { handler: Handler }) => {
+			if (name === "agy") agyCommand = command.handler;
+		},
 		registerTool: (tool: AnyToolDefinition) => {
 			tools.set(tool.name, tool);
 		},
@@ -137,7 +142,13 @@ export async function startSession(
 		}
 		throw err;
 	}
-	return { tools, home, cwd: workspace, sessionCwd, providerDef, shutdown: runShutdown };
+	const doctor = async () => {
+		if (!agyCommand) throw new Error("missing /agy command");
+		const notes: string[] = [];
+		await agyCommand("doctor", { ...ctx, hasUI: true, ui: { notify: (text: string) => notes.push(text) } });
+		return notes.join("\n");
+	};
+	return { tools, home, cwd: workspace, sessionCwd, providerDef, doctor, shutdown: runShutdown };
 }
 
 export function globalBridgeEntry(home: string): string {

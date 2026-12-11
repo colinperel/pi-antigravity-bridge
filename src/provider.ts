@@ -420,16 +420,17 @@ function stripCompactionWrapping(t: string): string {
 const TOOL_RESULT_HEAD = 800;
 const TOOL_RESULT_TAIL = 300;
 
-function capToolResultBody(t: string): string {
+function capToolResultBody(t: string, onTrim: () => void): string {
 	if (!t) return "(no text output)";
 	const overflow = t.length - TOOL_RESULT_HEAD - TOOL_RESULT_TAIL;
 	if (overflow <= 0) return t;
+	onTrim();
 	return `${t.slice(0, TOOL_RESULT_HEAD)}\n[${overflow} chars elided]\n${t.slice(-TOOL_RESULT_TAIL)}`;
 }
 
 const TOOL_CALL_ARGS_CAP = 200;
 
-function renderToolCalls(content: unknown): string {
+function renderToolCalls(content: unknown, onTrim: () => void): string {
 	if (!Array.isArray(content)) return "";
 	const lines: string[] = [];
 	for (const b of content) {
@@ -441,7 +442,10 @@ function renderToolCalls(content: unknown): string {
 		} catch {
 			argsText = "(unserializable args)";
 		}
-		if (argsText.length > TOOL_CALL_ARGS_CAP) argsText = `${argsText.slice(0, TOOL_CALL_ARGS_CAP)}…`;
+		if (argsText.length > TOOL_CALL_ARGS_CAP) {
+			onTrim();
+			argsText = `${argsText.slice(0, TOOL_CALL_ARGS_CAP)}…`;
+		}
 		lines.push(`[tool call: ${name ?? "?"}(${redactText(argsText)})]`);
 	}
 	return lines.join("\n");
@@ -593,6 +597,8 @@ export function compactionFingerprint(m: Message): string {
  *  blocks; tool-call and thinking blocks are dropped. The intent (which tool)
  *  is lost, but their results still surface separately as toolResult messages. */
 export interface DigestResult {
+	/** A summary, history window, tool argument or result was shortened to fit its limit. */
+	trimmed: boolean;
 	/** Digest body, "" when nothing rendered. */
 	text: string;
 	/** First index of the delta window (after clamp adjustments). */
@@ -660,9 +666,11 @@ export function buildContextDigestResult(
 	const own = opts.ownProvider ?? OWN_PROVIDER;
 	const maxChars = opts.maxChars ?? DIGEST_MAX_CHARS;
 	if (messages.length === 0) {
-		return { text: "", windowStart: 0, windowEnd: 0, deliveredFrom: 0 };
+		return { text: "", trimmed: false, windowStart: 0, windowEnd: 0, deliveredFrom: 0 };
 	}
 
+	let trimmed = false;
+	const markTrimmed = () => { trimmed = true; };
 	const deltaParts: string[] = [];
 	// Message index each delta part was rendered from: the budget cut has to
 	// report which messages actually shipped, not just how many parts.
@@ -691,7 +699,7 @@ export function buildContextDigestResult(
 		const m = messages[i];
 		if (m.role === "assistant") {
 			if (opts.bound !== false && m.provider === own) continue; // our own turn: already in agy's DB
-			const t = [blocksToText(m.content).trim(), renderToolCalls(m.content)].filter(Boolean).join("\n");
+			const t = [blocksToText(m.content).trim(), renderToolCalls(m.content, markTrimmed)].filter(Boolean).join("\n");
 			if (!t) continue;
 			deltaParts.push(`[assistant turn from ${m.provider}]\n${t}`);
 			partIdx.push(i);
@@ -705,7 +713,7 @@ export function buildContextDigestResult(
 			if (opts.excludeToolCallIds?.has(m.toolCallId)) continue;
 			const t = blocksToText(m.content).trim();
 			deltaParts.push(
-				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${capToolResultBody(t)}`,
+				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${capToolResultBody(t, markTrimmed)}`,
 			);
 			partIdx.push(i);
 		}
@@ -728,12 +736,14 @@ export function buildContextDigestResult(
 			? maxChars - Math.min(delta.length + SEP.length, Math.floor(maxChars / 2))
 			: maxChars;
 	if (summaryPart && maxChars > 0 && summaryPart.length > summaryCap) {
+		trimmed = true;
 		const room = Math.max(0, summaryCap - MARKER.length - 1);
 		summaryPart = `${summaryPart.slice(0, room)}\n${MARKER}`;
 	}
 	let oldestKept = partIdx.length > 0 ? partIdx[0] : end;
 	if (maxChars > 0) {
 		const budget = Math.max(0, maxChars - (summaryPart ? summaryPart.length + SEP.length : 0));
+		if (delta.length > budget) trimmed = true;
 		const pin = opts.pinLastUser && delta.length > budget ? lastUserPart(messages, partIdx) : -1;
 		if (pin >= 0) {
 			// The latest user message is the request the interrupted task
@@ -793,7 +803,7 @@ export function buildContextDigestResult(
 	const text = [summaryPart, delta]
 		.filter((s): s is string => typeof s === "string" && s.length > 0)
 		.join(SEP);
-	return { text, windowStart: start, windowEnd: end, deliveredFrom: text ? oldestKept : end };
+	return { text, trimmed, windowStart: start, windowEnd: end, deliveredFrom: text ? oldestKept : end };
 }
 
 export function buildContextDigest(
@@ -981,7 +991,14 @@ export interface NativeDisplayEvent {
 	diff?: string;
 }
 
+export interface HistoryDelivery {
+	mode: "sync" | "digest";
+	trimmed: boolean;
+	takeover: boolean;
+}
+
 export interface StreamSimpleDeps {
+	onHistoryDelivered?: (delivery: HistoryDelivery, key: string) => void;
 	entries: AgyModelEntry[];
 	store: SessionStore;
 	/** Stream-json driver (the tested default engine). Turns run on the
@@ -2305,6 +2322,7 @@ export function buildLateResultPrompt(late: LateToolResult[], userPrompt?: strin
 // --- stream-json engine -------------------------------------------------------
 
 export interface DriverDeps {
+	onHistoryDelivered?: StreamSimpleDeps["onHistoryDelivered"];
 	driver: TurnDriver;
 	roundTrips: ToolRoundTrips;
 	replay?: WrapperReplay;
@@ -3262,6 +3280,17 @@ async function runTurnDriver(
 	// The settle (and a park) adopt it instead of dropping the binding: the
 	// takeover's forced digest would otherwise be lost to the next turn.
 	let adoptedFallbackConv: string | undefined;
+	// A park and a successful unparked response are mutually exclusive proof
+	// of delivery. Continuations must not announce a second time.
+	let delivery: HistoryDelivery | undefined;
+	const reportDelivery = () => {
+		if (!delivery || ephemeral) return;
+		try {
+			deps.onHistoryDelivered?.(delivery, key);
+		} catch {
+			// A stale UI must never interrupt the tool round trip.
+		}
+	};
 	// Digest-mode latch the record carries: the churn gate's (kept across
 	// digest turns) or a new one from an over-budget sync takeover, persisted
 	// at the first park and at settle so the next turn stays on the digest
@@ -3643,6 +3672,7 @@ async function runTurnDriver(
 				// visibly, not surface as an unhandled rejection.
 				const input: { prompt: string; images?: Array<{ data: string; mimeType: string }>; contextBlock?: { uri: string; text: string } } =
 					syncAgyHeld ? syncRequest(false) : turn.inputFor(syncRequest(turn.freshConversation));
+				if (input.contextBlock) delivery = { mode: "sync", trimmed: false, takeover: syncTakeover };
 				turn.bound(key);
 				turn.dispatching();
 				let confirmedSyncConv: string | undefined;
@@ -3678,6 +3708,7 @@ async function runTurnDriver(
 						// session/load died: re-plan as a rebuild and ship the whole
 						// history to a fresh conversation; the gate re-opens there.
 						const fresh = turn.loadFailed(syncRequest(true));
+						if (fresh.contextBlock) delivery = { mode: "sync", trimmed: false, takeover: syncTakeover };
 						// The swap ships the whole transcript as history (any
 						// shape, the agy-only continue included): every user
 						// message up to here is delivered, so the steering window
@@ -3874,6 +3905,8 @@ async function runTurnDriver(
 			...(omitCurrentInputForForeignRedelivery ? [] : effectiveImages),
 			...late.flatMap((l) => l.images ?? []),
 		];
+		if (digestFinal) delivery = { mode: "digest", trimmed: !!digestRes?.trimmed, takeover: digestIncludesTail };
+		let fallbackDelivery: HistoryDelivery | undefined;
 		const acpFallback =
 			!syncTurn && deps.engine === "acp" && requestConversation && (!resume || foreignResume) && late.length === 0
 				? (() => {
@@ -3890,6 +3923,7 @@ async function runTurnDriver(
 									excludeToolCallIds: excludedHistoryToolCallIds.size > 0 ? excludedHistoryToolCallIds : undefined,
 								})
 							: null;
+						if (freshDigest?.text) fallbackDelivery = { mode: "digest", trimmed: freshDigest.trimmed, takeover: digestIncludesTail };
 						// Both features off: the variant would equal the plain prompt.
 						if (!fbSys && !freshDigest?.text) return undefined;
 						return {
@@ -3935,6 +3969,7 @@ async function runTurnDriver(
 					fallback: acpFallback,
 					onSessionBound: ({ sessionId, fresh }) => {
 						confirmedDigestConv = sessionId;
+						if (acpFallback && fresh && sessionId !== requestConversation) delivery = fallbackDelivery;
 						if (foreignResume && acpFallback && fresh && sessionId !== requestConversation) {
 							adoptedFallbackConv = sessionId;
 							// The fallback digest ignores the delivered summary id, so
@@ -4036,6 +4071,7 @@ async function runTurnDriver(
 		}
 	};
 	if ((await drainTurn(handle)) === "parked") {
+		reportDelivery();
 		commitClaimedDead();
 		if (!ephemeral && mainSteeredActive.length > 0) pendingDetachedSteers.delete(key);
 		// A park proves agy got the prompt and is working in this conversation.
@@ -4216,6 +4252,7 @@ async function runTurnDriver(
 			}
 		}
 	}
+	if (outcome.status === "OK" && !outcome.aborted && outcome.promptAttempted !== false && !silentDrop && !oldTurnQuota) reportDelivery();
 	// Gap closer: the result landed while the turn was still live (reentry
 	// above), the turn ended, and the model never polled. Same strand, same
 	// fix: sweep and deliver as a late run in the same conversation. Single
@@ -5107,6 +5144,7 @@ export function createStreamSimple(
 				replay: deps.replay,
 				nativeActive: deps.nativeActive,
 				onNativeEvent: deps.onNativeEvent,
+				onHistoryDelivered: deps.onHistoryDelivered,
 				onNativeBackground: deps.onNativeBackground,
 				roster: deps.roster,
 				pendingCompactionHandoff: deps.pendingCompactionHandoff,

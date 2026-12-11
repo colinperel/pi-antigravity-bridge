@@ -17,7 +17,8 @@ import { agyAuthenticationMessage } from "./agy-install.js";
 import { agyConversationDir } from "./agy-paths.js";
 import { agyVersionVerdict, checkAgyCliVersion, describeAgyVersionCheck, MIN_AGY_ACP_VERSION, MIN_AGY_VERSION } from "./agy-version.js";
 import { isValidAgyAgentName, listAgyAgents } from "./agents.js";
-import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.js";
+import { sessionKey, type HistoryDelivery } from "./provider.js";
+import { liveSessionId } from "./runtime.js";
 import { artifactOpenCommand, listAgyArtifacts } from "./artifacts.js";
 import { showArtifactsBrowser } from "./artifacts-ui.js";
 import {
@@ -167,6 +168,8 @@ export interface AgyCommandCtx {
 	/** Engine latched at extension load (see the provider wiring note). */
 	engine: Engine;
 	getMcpPort: () => number | null;
+	gateStatus: () => string;
+	lastDelivery: () => HistoryDelivery | undefined;
 	/** stream-json MCP-home isolation state (issue #14): false when the CLI
 	 *  refused --gemini_dir or a sandbox override kept the legacy path. */
 	streamIsolated: boolean;
@@ -197,7 +200,7 @@ function settingsRows(): string[] {
 			"readOnly:",
 			config.readOnly ? "on (provider turns are refused)" : "off",
 		),
-		row("permissions:", perm),
+		row("native prompts:", perm),
 		row("AskAntigravity tool:", config.askTool ? "on" : "off"),
 		row("Web tools:", config.webTools ? "on" : "off"),
 		row("AskAntigravity model:", config.defaultModel),
@@ -210,12 +213,15 @@ function settingsRows(): string[] {
 	];
 }
 
+function engineLabel(engine: Engine, configured: Engine): string {
+	return engine === configured ? engine : engine + " (pending reload: " + configured + ")";
+}
+
 function statusText(ctx: AgyCommandCtx): string {
-	const config = loadConfig();
 	const source = ctx.usingFallback ? "fallback (agy models failed)" : "discovered";
 	return [
 		"Antigravity bridge",
-		`  engine:        ${config.engine}${config.engine === "stream-json" ? " (agy CLI fallback)" : " (agy acp)"}`,
+		`  engine:        ${engineLabel(ctx.engine, loadConfig().engine)}`,
 		`  models:        ${ctx.entries.length} ${source}`,
 		...settingsRows(),
 		`  sessions:      ${ctx.store.size} bound`,
@@ -380,6 +386,12 @@ const HANDLERS: Record<AgySubcommandName, AgyHandler> = {
 		const engine = ctx.engine;
 		const snap = (engine === "acp" ? ctx.acpDriver : ctx.driver).snapshot();
 		const port = ctx.getMcpPort();
+		const sid = liveSessionId(cmdCtx.sessionManager);
+		const lookup = ctx.store.getChecked(sessionKey(sid ? { sessionId: sid } : undefined, cmdCtx.cwd, engine));
+		const handoff = config.handoff !== "sync" ? "digest" : engine !== "acp" ? "digest (sync requires ACP)"
+			: !lookup.ok ? "sync configured; binding unknown" : lookup.session?.sync?.digestFallback ? "digest (sync fallback)" : "sync";
+		const gate = ctx.gateStatus();
+		const delivery = ctx.lastDelivery();
 		const rawCliCheck = await checkAgyCliVersion(resolveAgyBinary());
 		const cliFloor = engine === "acp" ? MIN_AGY_ACP_VERSION : MIN_AGY_VERSION;
 		const cliCheck = rawCliCheck.status === "ok" || rawCliCheck.status === "unsupported"
@@ -387,13 +399,18 @@ const HANDLERS: Record<AgySubcommandName, AgyHandler> = {
 			: rawCliCheck;
 		const lines = [
 			"Antigravity doctor (no tokens spent)",
-			`  engine:        ${engine}`,
+			`  engine:        ${engineLabel(engine, config.engine)}`,
+			`  Pi gate:       ${gate}`,
+			`  handoff:       ${handoff}`,
+			`  conversation:  ${!lookup.ok ? "store unavailable" : lookup.session ? "bound" : "unbound"}`,
+			`  last takeover: ${delivery ? delivery.mode + (delivery.trimmed ? " (trimmed)" : "") : "none observed"}`,
+			"  auth:          shared agy CLI; sign-in not checked (use /agy quota)",
 			`  bridge:        ${config.bridgeTools}${port ? ` (port ${port})` : " (not running)"}`,
 			...(config.bridgeTools === "codemode" && !pi.getActiveTools().includes("codemode")
 				? ["  bridge:        codemode tool INACTIVE in pi; the engine sees an all-mode catalog without the codemode note. Activate with --tools codemode or the defaultTools setting."]
 				: []),
-			`  driver:        ${snap.state}${snap.pid ? ` pid=${snap.pid}` : ""}${snap.conversationId ? ` session=${snap.conversationId.slice(0, 8)}` : ""}`,
-			`  driver stats:  spawns=${snap.stats.spawns} turns=${snap.stats.turns} reused=${snap.stats.reused} recycles=${snap.stats.recycles}${snap.stats.lastRecycleReason ? ` (last: ${snap.stats.lastRecycleReason})` : ""}`,
+			`  driver:        ${snap.state}${snap.pid ? ` pid=${snap.pid}` : ""}`,
+			`  driver stats:  spawns=${snap.stats.spawns} turns=${snap.stats.turns} reused=${snap.stats.reused} recycles=${snap.stats.recycles}`,
 			`  sessions:      ${ctx.store.size} bound`,
 			`  models:        ${ctx.entries.length} ${ctx.usingFallback ? "FALLBACK (agy models failed)" : "discovered"}`,
 			`  agy cli:       ${describeAgyVersionCheck(cliCheck)} (min ${cliFloor})`,
@@ -402,7 +419,7 @@ const HANDLERS: Record<AgySubcommandName, AgyHandler> = {
 		];
 		if (snap.engine === "acp" && snap.acp) {
 			lines.push(
-				`  acp session:   ${snap.acp.sessionId ?? "(none)"}`,
+				`  acp session:   ${snap.acp.sessionId ? "held" : "none"}`,
 				`  acp server:    ${snap.acp.serverVersion ?? "unknown"}${snap.acp.agentTitle ? ` (${snap.acp.agentTitle})` : ""}`,
 				`  acp stats:     prompts=${snap.acp.prompts} created=${snap.acp.sessionsCreated} loaded=${snap.acp.sessionsLoaded} kills=${snap.acp.kills} reconnects=${snap.acp.reconnects}`,
 			);
@@ -416,14 +433,19 @@ const HANDLERS: Record<AgySubcommandName, AgyHandler> = {
 		}
 		if (snap.lifecycle.length > 0) {
 			lines.push("  lifecycle (last 5):");
-			for (const entry of snap.lifecycle.slice(-5)) lines.push(`    ${entry}`);
+			// Keep only the timestamp and event name, not colon-delimited
+			// turn identifiers, close reasons or the driver's JSON payload.
+			for (const entry of snap.lifecycle.slice(-5)) {
+				const [time, event] = entry.split(" ", 2);
+				if (event) lines.push("    " + time + " " + event.split(":", 1)[0]);
+			}
 		}
 		if (engine === "acp") lines.push("  acp transport: agy acp (shared CLI authentication, isolated MCP home)");
-		if (engine === "acp" && resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions({ cwd: cmdCtx.cwd })) !== "off"
+		if (engine === "acp" && gate !== "off"
 			&& rawCliCheck.status === "ok" && agyVersionVerdict(rawCliCheck.raw, "1.5.12").status === "unsupported") {
 			// Same condition as the session_start wiring warn, surfaced here
 			// because a daily-log-only signal is easy to miss (review S2).
-			lines.push(`  approval gate: ON but hook delivery is verified only on agy >= 1.5.12 (this: ${rawCliCheck.raw}; issue #18)`);
+			lines.push(`  approval gate: hook delivery is verified only on agy >= 1.5.12 (this: ${rawCliCheck.raw}; issue #18)`);
 		}
 		if (engine === "stream-json" && ctx.streamIsolated) lines.push("  stream transport: agy stream-json (shared CLI authentication, isolated MCP home)");
 		if (engine === "stream-json" && !ctx.streamIsolated) lines.push("  stream transport: agy stream-json (shared CLI authentication, GLOBAL MCP registration: isolation unavailable)");

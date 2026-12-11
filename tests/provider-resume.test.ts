@@ -1290,6 +1290,7 @@ class TakeoverDriver {
 }
 
 function takeoverStream(engine: "stream-json" | "acp", handoff?: Set<string>) {
+	const deliveries: unknown[] = [];
 	const d = new TakeoverDriver();
 	d.rt = new ToolRoundTrips(d as unknown as StreamDriver);
 	const store = new SessionStore(tmpStorePath());
@@ -1299,9 +1300,10 @@ function takeoverStream(engine: "stream-json" | "acp", handoff?: Set<string>) {
 		driver: d as unknown as StreamDriver,
 		...(engine === "acp" ? { acpDriver: d as unknown as StreamDriver, engine: "acp" as const } : { engine }),
 		roundTrips: d.rt,
+		onHistoryDelivered: (delivery) => deliveries.push(delivery),
 		...(handoff ? { pendingCompactionHandoff: handoff } : {}),
 	});
-	return { d, store, streamSimple };
+	return { d, store, streamSimple, deliveries };
 }
 
 const RT = 1_700_000_100_000;
@@ -1329,9 +1331,23 @@ for (const engine of ["stream-json", "acp"] as const) {
 		bashToolResult("call-g1", "3 failures in parser.test.ts", RT + 4),
 	];
 
+	test(`[${engine}] a trimmed takeover reports once on delivery, not on continuation`, async () => {
+		await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
+			const { d, streamSimple, deliveries } = takeoverStream(engine);
+			const opts = { ...options, sessionId: "trimmed-takeover" } as unknown as SimpleStreamOptions;
+			const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });
+			const messages = [...foreignTail.slice(0, -1), bashToolResult("call-g1", "x".repeat(5000), RT + 4)];
+			d.parkNext = true;
+			assert.deepEqual(await collect(streamSimple(model, ctx(messages), opts)), []);
+			assert.deepEqual(deliveries, [{ mode: "digest", trimmed: true, takeover: true }]);
+			assert.deepEqual(await collect(streamSimple(model, ctx([...messages, ...parkedCall]), opts)), []);
+			assert.equal(deliveries.length, 1);
+		});
+	});
+
 	test(`[${engine}] takeover steering: a bound foreign takeover that parks does not re-send the delivered user messages`, async () => {
 		await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
-			const { d, streamSimple } = takeoverStream(engine);
+			const { d, streamSimple, deliveries } = takeoverStream(engine);
 			const opts = { ...options, sessionId: `steer-foreign-${engine}` } as unknown as SimpleStreamOptions;
 			const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });
 			assert.deepEqual(await collect(streamSimple(model, ctx(bind), opts)), []);
@@ -1339,6 +1355,7 @@ for (const engine of ["stream-json", "acp"] as const) {
 			assert.deepEqual(await collect(streamSimple(model, ctx(foreignTail), opts)), []);
 			assert.equal(d.requests.length, 2);
 			assert.ok(d.requests[1].prompt.includes(BOUND_HANDOFF_RESUME_PROMPT));
+			assert.deepEqual(deliveries, [{ mode: "digest", trimmed: false, takeover: true }]);
 			// Continuation: the takeover's bridge call settles; no user input.
 			assert.deepEqual(await collect(streamSimple(model, ctx([...foreignTail, ...parkedCall]), opts)), []);
 			assert.equal(d.requests.length, 2, "no late run re-sends the digest's user messages as steers");

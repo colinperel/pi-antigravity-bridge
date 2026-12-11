@@ -32,6 +32,7 @@ import {
 	entriesFromRaw,
 	FALLBACK_MODELS,
 	loadModelCatalogRaw,
+	refreshModelCatalog,
 	toPiModel,
 	type AgyModelEntry,
 } from "../src/models.js";
@@ -46,6 +47,7 @@ import {
 	answerPoll,
 	rotateSessionOnCompaction,
 	sessionKey,
+	type HistoryDelivery,
 	type NativeDisplayEvent,
 } from "../src/provider.js";
 import { handoffToast } from "../src/handoff-toast.js";
@@ -63,6 +65,7 @@ import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval
 import {
 	hookScriptSource,
 	removeGateHooks,
+	gateHooksStaged,
 	sessionGateDir,
 	stageGateHooks,
 	sweepWorkspaceGateGroups,
@@ -145,10 +148,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 
 	const binary = resolveAgyBinary();
 
-	// Discover once at load. Failure is non-fatal: FALLBACK_MODELS keeps the
-	// picker populated so the user gets a clear runtime error from agy rather
-	// than an empty model list. /reload re-runs this and refreshes after an
-	// `agy update`.
+	// Seed the picker before startup selection. Hosts without refreshModels
+	// still discover on load; a missing CLI never empties the picker.
 	// loadModelCatalogRaw serves a short-TTL cache (<agentDir>/antigravity-bridge/
 	// models-cache.json) so reloads are instant and only re-spawn in the
 	// background when stale. Derive both catalogs from the same raw text
@@ -157,8 +158,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const raw = await loadModelCatalogRaw(binary);
 	const discovered = entriesFromRaw(raw);
 	const toolModels = toolModelsFromRaw(raw);
-	const usingFallback = discovered.length === 0;
-	const entries: AgyModelEntry[] = usingFallback ? FALLBACK_MODELS : discovered;
+	let usingFallback = discovered.length === 0;
+	const entries = usingFallback ? [...FALLBACK_MODELS] : discovered;
 	// Engine latched at load: /agy engine takes effect on the next pi start
 	// (documented). Everything below resolves from THIS value - per-call
 	// config reads would let a mid-session flip leave ToolRoundTrips,
@@ -169,7 +170,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// rides native content blocks; stream-json stages user attachments to
 	// temp files and the prompt points the model at them (prompt-images.ts).
 	const modelInput: Array<"text" | "image"> = ["text", "image"];
-	const models = entries.map((e) => toPiModel(e, modelInput));
+	const registrationModels = () => entries.map((e) => ({
+		...toPiModel(e, modelInput),
+		label: engine === "acp" ? "Antigravity · ACP" : "Antigravity · CLI",
+	}));
 
 	// failAll reasons the bridge treats as routine (turn end / shutdown
 	// sweep), not faults. Shared by the emitters below and the mcpLog
@@ -218,7 +222,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	};
 	fileLog.log(
 		"extension-load",
-		{ engine, models: models.length, fallback: usingFallback, bridge: loadConfig().bridgeTools, askTool: loadConfig().askTool, webTools: loadConfig().webTools },
+		{ engine, models: entries.length, fallback: usingFallback, bridge: loadConfig().bridgeTools, askTool: loadConfig().askTool, webTools: loadConfig().webTools },
 		"info",
 	);
 
@@ -235,6 +239,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// so none may stage into, remove, or load another's hooks file.
 	const gateDir = sessionGateDir(randomBytes(8).toString("hex"));
 	let lastConversationId: string | undefined;
+	let lastDelivery: HistoryDelivery | undefined;
 	let realmSession: RealmSession | null = null;
 	// Loaded model-invocable skill upper bound: Pi's before_agent_start supplies
 	// the mutable systemPromptOptions shared across all before_agent_start handlers.
@@ -286,7 +291,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const getBridgeTools = () => bridgedPiTools(pi.getAllTools(), pi.getActiveTools(), loadConfig().bridgeTools, hiddenBridgeTools, engine);
 	// Staged gate hooks do not stop agy's own request_permission path, so when
 	// true the ACP driver stops letting skipPermissions auto-allow it.
-	let gateActive = false;
+	let stagedMode: ReturnType<typeof resolveGateMode> = "off";
 	// Set while a required approval gate is not staged; provider turns are
 	// refused until the shadows are registered (fail closed).
 	let gateUnavailable: string | undefined;
@@ -424,7 +429,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// answers allow, deny answers deny, everything else opens a dialog
 		// (esc and headless deny fail-closed) under the shared dialog lock.
 		permissionPolicy: () => (loadConfig().approvals.mode === "allow" ? "auto" : "deny"),
-		gateActive: () => gateActive,
+		gateActive: () => stagedMode !== "off",
 		onPermissionRequest: async (req) => {
 			const ui = activeUi;
 			if (loadConfig().approvals.mode === "deny" || !ui) return undefined;
@@ -862,6 +867,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		replay,
 		nativeActive,
 		onNativeEvent,
+		onHistoryDelivered(delivery, key) {
+			const sid = liveSessionId(currentSessionManager);
+			if (!delivery.takeover || !sessionCwd || key !== sessionKey(sid ? { sessionId: sid } : undefined, sessionCwd, engine)) return;
+			lastDelivery = delivery;
+			if (delivery.trimmed) {
+				activeUi?.notify("Antigravity resumed with recent context. Some history was trimmed to fit.", "info");
+			}
+		},
 		onNativeBackground: (info) => armConversationWatcher(info.conversationId, info.turnStartMs),
 		roster,
 		gateUnavailable: () => gateUnavailable,
@@ -887,17 +900,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		baseUrl: "agy-bridge://antigravity",
 		apiKey: "not-used",
 		api: "agy-bridge",
-		models: models.map((m) => ({
-			id: m.id,
-			name: m.name,
-			api: m.api,
-			reasoning: m.reasoning,
-			thinkingLevelMap: m.thinkingLevelMap,
-			input: m.input,
-			cost: m.cost,
-			contextWindow: m.contextWindow,
-			maxTokens: m.maxTokens,
-		})),
+		models: registrationModels(),
+		async refreshModels({ signal, allowNetwork, force }: { signal: AbortSignal; allowNetwork: boolean; force?: boolean }) {
+			// Pi also invokes this hook for cache-only startup and registration.
+			if (!allowNetwork) return registrationModels();
+			const catalog = await refreshModelCatalog(binary, { signal, force });
+			if (catalog && !signal.aborted) {
+				// The driver, /agy and AskAntigravity retain these array references.
+				entries.splice(0, entries.length, ...catalog.entries);
+				toolModels.splice(0, toolModels.length, ...toolModelsFromRaw(catalog.raw));
+				usingFallback = false;
+			}
+			return registrationModels();
+		},
 		// pi-ai's provider registry is process-global and every session's factory
 		// call registers again: register the realm's stable dispatcher so each
 		// call routes to its own session's streamSimple.
@@ -907,12 +922,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	registerAgyCommand(pi, {
 		entries,
 		store,
-		usingFallback,
+		get usingFallback() { return usingFallback; },
 		driver,
 		acpDriver,
 		engine,
 		getMcpPort: () => mcpHandle?.port ?? null,
-	streamIsolated: streamHome.isolated,
+		gateStatus: () => {
+			if (gateUnavailable) return "unavailable (provider blocked)";
+			if (stagedMode === "off") return "off";
+			return mcpHandle && gateHooksStaged(gateDir) ? stagedMode + " (hooks staged)" : "unavailable (hooks or listener missing)";
+		},
+		lastDelivery: () => lastDelivery,
+		streamIsolated: streamHome.isolated,
 		bridgeTools: getBridgeTools,
 		hiddenBridgeTools,
 		fileLog,
@@ -1023,6 +1044,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// normal toolUse loop (native cards, permissions, hooks) - no patch, no
 	// privileged API. Started on session_start, torn down on session_shutdown.
 	pi.on("session_start", async (event, ctx) => {
+		lastDelivery = undefined;
 		currentSessionManager = ctx.sessionManager;
 		sessionCwd = ctx.cwd;
 		realmSession ??= joinRealm();
@@ -1419,7 +1441,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			{
 				const cfg = loadConfig();
 				const mode = gateMode;
-				gateActive = mode !== "off";
+				stagedMode = mode;
 				if (mode !== "off" && engine === "acp") {
 					// Staged-home hook delivery is probe-verified on agy 1.5.12
 					// only (issue #18); older ACP builds may not honor it. Warn
@@ -1536,6 +1558,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// The UI is going away; a later auth-url must fall back to stderr
 		// instead of toasting into a dead UI (where it would be lost).
 		activeUi = null;
+		currentSessionManager = undefined;
+		sessionCwd = undefined;
 		clearEligibleSkills();
 		const h = mcpHandle;
 		mcpHandle = null;

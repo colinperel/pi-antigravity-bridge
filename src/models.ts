@@ -138,10 +138,13 @@ export async function spawnAgyRaw(
 	args: string[],
 	timeoutMs: number = DISCOVERY_TIMEOUT_MS,
 	capBytes: number = MODELS_OUTPUT_CAP_BYTES,
+	signal?: AbortSignal,
 ): Promise<string> {
 	try {
 		return await new Promise<string>((resolve, reject) => {
 			const proc = spawn(binary, args, {
+				signal,
+				killSignal: "SIGKILL",
 				stdio: ["ignore", "pipe", "ignore"],
 				shell: false,
 			});
@@ -189,8 +192,8 @@ export async function spawnAgyRaw(
 }
 
 /** Spawn `agy models`: the model catalog listing. */
-export async function spawnAgyModelsRaw(binary: string): Promise<string> {
-	return spawnAgyRaw(binary, ["models"]);
+export async function spawnAgyModelsRaw(binary: string, signal?: AbortSignal): Promise<string> {
+	return spawnAgyRaw(binary, ["models"], undefined, undefined, signal);
 }
 
 // --- catalog cache ----------------------------------------------------------
@@ -234,9 +237,9 @@ function readModelsCache(cachePath: string = modelsCachePath()): ModelsCache | n
 /** Atomically persist the raw catalog text (temp + rename, mode 0o600).
  *  Best-effort: a write failure just means the next load re-spawns. */
 function writeModelsCache(raw: string, cachePath: string = modelsCachePath()): void {
-	fs.mkdirSync(path.dirname(cachePath), { recursive: true });
 	const tmp = `${cachePath}.${process.pid}.tmp`;
 	try {
+		fs.mkdirSync(path.dirname(cachePath), { recursive: true });
 		fs.writeFileSync(tmp, JSON.stringify({ raw, savedAt: Date.now() }, null, 2) + "\n", {
 			mode: 0o600,
 		});
@@ -250,16 +253,29 @@ function writeModelsCache(raw: string, cachePath: string = modelsCachePath()): v
 	}
 }
 
+/** Only forced refreshes bypass a fresh catalog. Never replace it with a failed discovery. */
+export async function refreshModelCatalog(
+	binary: string,
+	{ signal, force }: { signal?: AbortSignal; force?: boolean } = {},
+	cachePath = modelsCachePath(),
+) {
+	if (signal?.aborted) return;
+	const cache = force ? null : readModelsCache(cachePath);
+	const cached = cache && Date.now() - cache.savedAt < MODELS_CACHE_TTL_MS ? cache.raw : undefined;
+	const raw = cached ?? await spawnAgyModelsRaw(binary, signal);
+	const entries = entriesFromRaw(raw);
+	if (signal?.aborted || entries.length === 0) return;
+	if (!cached) writeModelsCache(raw, cachePath);
+	return { entries, raw };
+}
+
 /** Fire-and-forget refresh of the models cache. Called on a stale-cache load so
  *  the next load sees fresh data without this one having to wait on agy. */
 export function refreshModelsInBackground(
 	binary: string,
 	cachePath: string = modelsCachePath(),
 ): void {
-	void spawnAgyModelsRaw(binary)
-		.then((raw) => {
-			if (raw) writeModelsCache(raw, cachePath);
-		})
+	void refreshModelCatalog(binary, { force: true }, cachePath)
 		.catch(() => {
 			/* best effort: leave the stale cache in place */
 		});
@@ -271,10 +287,7 @@ export function refreshModelsInBackground(
  *    - Stale cache (>= TTL): return it instantly, refresh in the background.
  *    - No cache: spawn once (blocks), persist. First-ever load only.
  *
- *  pi registers providers with a static model list, so a background refresh only
- *  updates the cache for the NEXT load; the current session keeps whatever this
- *  returned. The provider falls back to FALLBACK_MODELS when the raw yields no
- *  Gemini entries (agy missing/auth-failed). */
+ *  A stale startup snapshot changes on Pi's next provider refresh or reload. */
 export async function loadModelCatalogRaw(
 	binary: string,
 	cachePath: string = modelsCachePath(),
@@ -286,9 +299,7 @@ export async function loadModelCatalogRaw(
 		return cache.raw;
 	}
 	// No cache: populate it. Blocks once; later loads hit the cache above.
-	const raw = await spawnAgyModelsRaw(binary);
-	if (raw) writeModelsCache(raw, cachePath);
-	return raw;
+	return (await refreshModelCatalog(binary, { force: true }, cachePath))?.raw ?? "";
 }
 
 /** Parse raw `agy models` text into the provider's model entries.
