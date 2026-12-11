@@ -3,6 +3,11 @@
 // neither as a declaration nor in codemode's catalog of callable tools.
 // Runs the factory in a scratch HOME and agent dir with a stub agy (AGY_BIN),
 // driving turns through a faux provider instead of the CLI.
+//
+// Where codemode's catalog lives is a pi version detail (1.6.x: the codemode
+// tool description; 1.9.x: the system prompt's `codemode` section), so the
+// catalog checks read every model-visible text and the codemode script proves
+// which tools are callable.
 
 import { test } from "vitest";
 import assert from "node:assert/strict";
@@ -10,7 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, type Tool } from "@earendil-works/pi-ai";
-import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import {
 	createAgentSession,
 	createCodemodeExtension,
@@ -34,14 +39,20 @@ const SCRATCH_ENV_KEYS = [
 ] as const;
 
 type Extension = (pi: ExtensionAPI) => void;
+type ToolCall = ReturnType<typeof fauxToolCall>;
+type Execution = { name: string; isError: boolean; text: string };
+
+const PROBE_FILE = "probe.txt";
+const PROBE_CONTENT = "probe-content-7f3a";
 
 /** Run one prompt whose first turn emits a wrapper call the way the provider
- *  does for a mutating agy step; return the tools each request declared and
- *  the tool executions. */
+ *  does for a mutating agy step, plus any extra calls; return the tools and
+ *  system prompt each request carried and the tool executions. */
 async function runReplayTurn(
 	extensions: Extension[],
 	activate: string[] = [],
-): Promise<{ declared: Tool[][]; results: Array<{ name: string; isError: boolean }> }> {
+	extraCalls: ToolCall[] = [],
+): Promise<{ declared: Tool[][]; prompts: string[]; results: Execution[] }> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-wrapper-"));
 	const agentDir = path.join(dir, "agent");
 	const home = path.join(dir, "home");
@@ -50,6 +61,7 @@ async function runReplayTurn(
 	fs.writeFileSync(path.join(agentDir, "antigravity-bridge", "config.json"), JSON.stringify({ engine: "stream-json" }));
 	const agy = path.join(dir, "agy");
 	fs.writeFileSync(agy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	fs.writeFileSync(path.join(dir, PROBE_FILE), PROBE_CONTENT);
 	const prevEnvs = SCRATCH_ENV_KEYS.map((k) => [k, process.env[k]] as const);
 	delete process.env.AGY_ENGINE;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -61,16 +73,20 @@ async function runReplayTurn(
 	process.chdir(dir);
 
 	const declared: Tool[][] = [];
+	const prompts: string[] = [];
 	const faux = createFauxCore({ provider: "faux", api: "faux-api", models: [{ id: "m" }] });
 	faux.setResponses([
 		(ctx) => {
 			declared.push(getCurrentTools(ctx.messages));
-			return fauxAssistantMessage(fauxToolCall("antigravity", { tool: "write_to_file", key: "k1" }), {
-				stopReason: "toolUse",
-			});
+			prompts.push(getCurrentSystemPrompt(ctx.messages));
+			return fauxAssistantMessage(
+				[fauxToolCall("antigravity", { tool: "write_to_file", key: "k1" }), ...extraCalls],
+				{ stopReason: "toolUse" },
+			);
 		},
 		(ctx) => {
 			declared.push(getCurrentTools(ctx.messages));
+			prompts.push(getCurrentSystemPrompt(ctx.messages));
 			return fauxAssistantMessage("done");
 		},
 	]);
@@ -99,7 +115,7 @@ async function runReplayTurn(
 		}
 	};
 
-	const results: Array<{ name: string; isError: boolean }> = [];
+	const results: Execution[] = [];
 	try {
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: dir,
@@ -116,7 +132,10 @@ async function runReplayTurn(
 			settingsManager: SettingsManager.inMemory(),
 		});
 		session.subscribe((event) => {
-			if (event.type === "tool_execution_end") results.push({ name: event.toolName, isError: event.isError });
+			if (event.type !== "tool_execution_end") return;
+			const content: Array<{ type: string; text?: string }> = event.result?.content ?? [];
+			const text = content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("");
+			results.push({ name: event.toolName, isError: event.isError, text });
 		});
 		try {
 			await session.bindExtensions({});
@@ -138,7 +157,7 @@ async function runReplayTurn(
 		}
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
-	return { declared, results };
+	return { declared, prompts, results };
 }
 
 function assertWrapperUnseen(declared: Tool[][]): void {
@@ -156,14 +175,49 @@ test("replay wrapper: executes provider calls without being declared to the mode
 	const { declared, results } = await runReplayTurn([]);
 	assertWrapperUnseen(declared);
 	assert.ok(declared[0].some((t) => t.name === "read"), "other tools stay declared");
-	assert.deepEqual(results, [{ name: "antigravity", isError: false }]);
+	assert.deepEqual(
+		results.map(({ name, isError }) => ({ name, isError })),
+		[{ name: "antigravity", isError: false }],
+	);
 });
 
 test("replay wrapper: stays out of codemode's catalog in only mode", { timeout: 30000 }, async () => {
-	const { declared, results } = await runReplayTurn([createCodemodeExtension({ mode: "only" })], ["codemode"]);
+	// The script reports instead of throwing, so the wrapper and read outcomes
+	// both surface in one result.
+	const script = [
+		"const out = {};",
+		`try { out.read = await tools.read({ path: ${JSON.stringify(PROBE_FILE)} }); } catch (e) { out.read = "ERR " + e.message; }`,
+		'try { await tools.antigravity({ tool: "write_to_file", key: "script" }); out.wrapper = "called"; } catch (e) { out.wrapper = "ERR " + e.message; }',
+		"return out;",
+	].join("\n");
+	const { declared, prompts, results } = await runReplayTurn(
+		[createCodemodeExtension({ mode: "only" })],
+		["codemode"],
+		[fauxToolCall("codemode", { code: script })],
+	);
 	assertWrapperUnseen(declared);
-	const codemode = declared[0].find((t) => t.name === "codemode");
-	assert.ok(codemode, "codemode declared");
-	assert.ok(codemode.description.includes("### `read`"), "codemode lists other callable tools");
-	assert.deepEqual(results, [{ name: "antigravity", isError: false }]);
+	assert.ok(declared[0].some((t) => t.name === "codemode"), "codemode declared");
+
+	// The catalog the model reads lists real tools and never the wrapper.
+	const visible = [prompts[0], ...declared[0].map((t) => t.description)].join("\n");
+	assert.ok(visible.includes("### `read`"), "codemode catalog lists other callable tools");
+	assert.ok(!visible.includes("### `antigravity`"), "codemode catalog lists the wrapper");
+	assert.ok(!visible.includes("tools.antigravity"), "codemode catalog names the wrapper");
+	assert.ok(!visible.includes("Do not fabricate"), "codemode catalog describes the wrapper");
+
+	// The provider's replay still executes, once; scripts reach real tools
+	// only. Whether a script's nested calls emit their own executions varies
+	// by pi version, so only the wrapper and codemode runs are pinned.
+	assert.deepEqual(
+		results.filter((r) => r.name !== "read").map(({ name, isError }) => ({ name, isError })).sort((a, b) => a.name.localeCompare(b.name)),
+		[
+			{ name: "antigravity", isError: false },
+			{ name: "codemode", isError: false },
+		],
+	);
+	assert.ok(results.every((r) => !r.isError), `no execution failed: ${JSON.stringify(results)}`);
+	const scriptRun = results.find((r) => r.name === "codemode");
+	assert.ok(scriptRun, "codemode script ran");
+	assert.ok(scriptRun.text.includes(PROBE_CONTENT), `script read the probe file: ${scriptRun.text}`);
+	assert.match(scriptRun.text, /"wrapper":\s*"ERR /, `script reached the wrapper: ${scriptRun.text}`);
 });

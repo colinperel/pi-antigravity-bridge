@@ -4,11 +4,40 @@ How to build, test, and debug this extension outside pi.
 
 ## Build, test, typecheck
 
+This repository is a standalone fork of `packages/pi-antigravity-bridge` in the upstream [EstebanForge/pi-extensions](https://github.com/EstebanForge/pi-extensions) monorepo, so it carries its own toolchain (TypeScript, Vitest, tsx, and the Pi packages as dev dependencies). Node.js 22+.
+
 ```bash
-npm install
-npm test          # unit tests via vitest (no agy spawn, no network)
-npm run build     # tsc --noEmit type check
+npm ci                # exact install from package-lock.json
+npm test              # unit tests via vitest (no agy spawn, no network)
+npm run typecheck     # tsc --noEmit
+npm run build         # alias for typecheck: nothing is emitted, Pi loads the .ts sources
+npm run check         # typecheck + test
+npm run check:compat  # typecheck + test against each older pinned Pi release (needs registry access)
 ```
+
+`vitest.setup.ts` points `HOME`, `PI_CODING_AGENT_DIR`, and the `XDG_*` directories at a throwaway directory and drops inherited `AGY_*`/`GIT_*` variables, so the suite never reads or writes your real Pi, agy, or git configuration.
+
+### Pi version compatibility
+
+The root lockfile pins the primary Pi release (`@earendil-works/pi-*` 1.9.1). The peer range stays `^1.5.1`; each `compat/pi-<version>/` directory pins an older release the suite must keep passing (currently 1.6.1, the version upstream's monorepo lockfile resolves). `npm run check:compat` (or `bash scripts/check-pi-compat.sh compat/pi-1.6.1`) runs `npm ci` from that directory's lockfile in a temp dir, copies the sources beside it (Node and Vite resolve from real paths, so symlinks would load the root install), and runs `tsc --noEmit` and `vitest run`. Your `node_modules` is untouched.
+
+A compat manifest must equal the root `package.json` dependencies except the Pi pins; the script refuses a drifted one. After changing dependencies, regenerate it:
+
+```bash
+node -e '
+const r = require("./package.json"), v = "1.6.1";
+const dev = { ...r.devDependencies };
+for (const k of Object.keys(dev)) if (k.startsWith("@earendil-works/pi-")) dev[k] = v;
+const p = { name: `pi-antigravity-bridge-compat-pi-${v}`, private: true, type: "module",
+  description: `Pi ${v} compatibility install for scripts/check-pi-compat.sh; not a package.`,
+  dependencies: r.dependencies, devDependencies: dev };
+require("fs").writeFileSync(`compat/pi-${v}/package.json`, JSON.stringify(p, null, 2) + "\n");'
+(cd compat/pi-1.6.1 && npm install --package-lock-only --ignore-scripts)
+```
+
+### Packaging
+
+Dev dependencies never reach consumers: `files` publishes only `extensions`, `src`, and the docs, and Pi installs git packages with `npm install --omit=dev`. Check with `npm pack --dry-run` after adding files.
 
 The integration scripts below spawn a real `agy` process and need a logged-in account. The unit tests (`npm test`) need neither.
 

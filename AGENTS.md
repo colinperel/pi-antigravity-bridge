@@ -40,9 +40,11 @@ Stack: **TypeScript / Node.js (ESNext / ES2022, ESM module)** targeting Node.js 
 ## COMMANDS
 | Action | Command |
 |--------|---------|
-| Install | `npm install` |
+| Install | `npm ci` |
 | Test | `npm test` |
-| Build (typecheck) | `npm run build` |
+| Build (typecheck) | `npm run build` / `npm run typecheck` |
+| Gate | `npm run check` (typecheck + test) |
+| Older Pi releases | `npm run check:compat` (temp `npm ci` of `compat/pi-*/`; see docs/DEVELOPMENT.md) |
 | In-pi smoke | `npm run smoke:pi` |
 | Live stream-json smoke | `AGY_LIVE=1 node --experimental-strip-types scripts/smoke-stream-json.mjs` (spends quota) |
 | Live ACP smokes (bridge e2e, image, deferred-MCP #34) | `AGY_ACP_LIVE=1 npx tsx scripts/smoke-acp-bridge.mjs` / `smoke-acp-image.mjs` / `smoke-deferred-mcp.mjs` |

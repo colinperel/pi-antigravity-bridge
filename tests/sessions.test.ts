@@ -16,7 +16,9 @@ import { afterEach, test, vi } from "vitest";
 import { SessionStore } from "../src/sessions.js";
 
 const SESSIONS_MODULE_URL = new URL("../src/sessions.ts", import.meta.url).href;
-const WORKTREE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+// Child processes resolve `--import tsx` from their cwd: the package root
+// works standalone and, through hoisting, inside the monorepo.
+const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const createdTmpRoots: string[] = [];
 
@@ -609,7 +611,7 @@ test("SessionStore: 6 separate processes contending on one stale lock directory 
 				const child = spawn(
 					process.execPath,
 					["--import", "tsx", "--input-type=module", "-e", workerScript, p, `proc-${i}`, `conv-${i}`],
-					{ cwd: WORKTREE_ROOT, stdio: ["ignore", "ignore", "pipe"] },
+					{ cwd: PACKAGE_ROOT, stdio: ["ignore", "ignore", "pipe"] },
 				);
 				let stderr = "";
 				child.stderr.on("data", (chunk) => {
@@ -682,7 +684,7 @@ test.skipIf(process.platform === "win32")("SessionStore: paused stale writer aft
 	const childA = spawn(
 		process.execPath,
 		["--import", "tsx", "--input-type=module", "-e", writerAScript, p, readyFlag, resumeFlag],
-		{ cwd: WORKTREE_ROOT, stdio: ["ignore", "ignore", "pipe", "ipc"] },
+		{ cwd: PACKAGE_ROOT, stdio: ["ignore", "ignore", "pipe", "ipc"] },
 	);
 	let stderrA = "";
 	childA.stderr?.on("data", (chunk) => {
@@ -704,7 +706,7 @@ test.skipIf(process.platform === "win32")("SessionStore: paused stale writer aft
 			const childB = spawn(
 				process.execPath,
 				["--import", "tsx", "--input-type=module", "-e", writerBScript, p],
-				{ cwd: WORKTREE_ROOT, stdio: ["ignore", "ignore", "pipe"] },
+				{ cwd: PACKAGE_ROOT, stdio: ["ignore", "ignore", "pipe"] },
 			);
 			let stderr = "";
 			childB.stderr.on("data", (chunk) => {
@@ -836,7 +838,7 @@ test.skipIf(process.platform === "win32")("SessionStore: paused stale reclaimer 
 	const childA = spawn(
 		process.execPath,
 		["--import", "tsx", "--input-type=module", "-e", reclaimerAScript, p, staleSlotName],
-		{ cwd: WORKTREE_ROOT, stdio: ["ignore", "ignore", "pipe", "ipc"] },
+		{ cwd: PACKAGE_ROOT, stdio: ["ignore", "ignore", "pipe", "ipc"] },
 	);
 	let stderrA = "";
 	childA.stderr?.on("data", (chunk) => {
@@ -856,7 +858,7 @@ test.skipIf(process.platform === "win32")("SessionStore: paused stale reclaimer 
 		childB = spawn(
 			process.execPath,
 			["--import", "tsx", "--input-type=module", "-e", successorBScript, p],
-			{ cwd: WORKTREE_ROOT, stdio: ["ignore", "ignore", "pipe", "ipc"] },
+			{ cwd: PACKAGE_ROOT, stdio: ["ignore", "ignore", "pipe", "ipc"] },
 		);
 		childB.stderr?.on("data", (chunk) => {
 			stderrB += String(chunk);
