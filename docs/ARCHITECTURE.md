@@ -13,7 +13,9 @@ Shared infrastructure: session binding (`sessions.json`), runtime config, the `A
 ## Module map
 
 ```
-extensions/index.ts   pi extension entry: provider registration, model discovery, /agy command, lifecycle notices
+extensions/index.ts   pi extension entry: provider registration, model discovery, /agy command wiring, lifecycle notices
+src/commands.ts       /agy command: the subcommand table (names, usage, Tab values) driving help, Pi argument completion, and dispatch, plus the handlers
+src/settings-menu.ts  /agy settings menu (TUI) and the engine-switch modal shared with /agy engine
 src/provider.ts       streamSimple: pi Context -> agy turn -> pi event stream; owns the G9 round-trip store and the G1 digest
 src/driver.ts         stream-json driver: persistent agy process, turn serialization, conversation binding, park-paused caps (the overall cap resumes its remaining budget on unpark; the idle cap re-arms a fresh window)
 src/stream-events.ts  agy NDJSON event parser (init / step_update / result) + usage mapping onto pi's Usage

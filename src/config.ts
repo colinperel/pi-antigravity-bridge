@@ -42,15 +42,19 @@ export function logsDir(agentDir: string = getAgentDir()): string {
 
 /** Native `agy acp` is the default for new installs; stream-json remains
  *  a fully supported fallback. */
-export type Engine = "stream-json" | "acp";
+export const ENGINES = ["acp", "stream-json"] as const;
+export type Engine = (typeof ENGINES)[number];
 
 /** The engine a fresh install runs when nothing is configured (no file key,
  *  no AGY_ENGINE): the official ACP server. Unknown/stale stored values also
  *  fall back here. Startup checks that the required agy CLI is available. */
 export const DEFAULT_ENGINE: Engine = "acp";
-export type AgyMode = "accept-edits" | "plan";
-export type ThinkingTier = "low" | "medium" | "high" | "xhigh";
-export type BridgeTools = "none" | "mcp" | "all" | "codemode";
+export const AGY_MODES = ["accept-edits", "plan"] as const;
+export type AgyMode = (typeof AGY_MODES)[number];
+export const THINKING_TIERS = ["low", "medium", "high", "xhigh"] as const;
+export type ThinkingTier = (typeof THINKING_TIERS)[number];
+export const BRIDGE_TOOLS = ["all", "mcp", "codemode", "none"] as const;
+export type BridgeTools = (typeof BRIDGE_TOOLS)[number];
 
 /** How ACP turns report token usage while Gate B stands (agy sends none).
  *  "estimate" (default): word-boundary regex over prompt/response/thought

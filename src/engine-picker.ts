@@ -144,6 +144,11 @@ function executableSuffixes(platform: NodeJS.Platform): string[] {
 	return platform === "win32" ? [".EXE"] : [""];
 }
 
+/** The agy binary to spawn: the AGY_BIN override, else `agy` on PATH. */
+export function resolveAgyBinary(): string {
+	return process.env.AGY_BIN || "agy";
+}
+
 /** True when the `agy` CLI binary can be found. A binRef carrying a path
  *  separator must exist as a file - backslashes count as separators on
  *  win32, where path.join would mangle a bare "C:\..." AGY_BIN into a PATH
