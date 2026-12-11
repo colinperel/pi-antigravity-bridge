@@ -1,7 +1,9 @@
 // Issue #32 wiring pin: the factory's session_before_compact handler must
 // fold agy-native-event entries into preparation.fileOps so a REAL
 // session.compact() renders them in the summary's file lists. Deleting the
-// handler, or the preparation.fileOps argument, fails this test.
+// handler, or the preparation.fileOps argument, fails this test. Only the
+// span being summarized counts: entries before the previous compaction
+// belong to earlier summaries.
 
 import { test } from "vitest";
 import assert from "node:assert/strict";
@@ -22,7 +24,11 @@ const SCRATCH_ENV_KEYS = ["PI_CODING_AGENT_DIR", "HOME", "USERPROFILE", "AGY_AGE
 
 type Extension = (pi: ExtensionAPI) => void;
 
-async function compactSeeded(entries: Array<{ customType: string; data: unknown }>): Promise<string> {
+type Seed = { customType: string; data: unknown };
+
+const userMessage = (text: string): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+
+async function compactSeeded(seed: (sm: SessionManager) => void): Promise<string> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-compact-e2e-"));
 	const agentDir = path.join(dir, "agent");
 	const home = path.join(dir, "home");
@@ -88,14 +94,7 @@ async function compactSeeded(entries: Array<{ customType: string; data: unknown 
 			assert.ok(model, "faux model registered");
 			await session.setModel(model);
 
-			const seed: Message = { role: "user", content: [{ type: "text", text: "summarize this" }], timestamp: Date.now() };
-			// A second user message pins the cut point after the first (pi's
-			// keep-recent budget holds the tail), so entry 0 lands in the
-			// summarizable window instead of "session too small".
-			const tail: Message = { role: "user", content: [{ type: "text", text: "tail" }], timestamp: Date.now() };
-			session.sessionManager.appendMessage(seed);
-			session.sessionManager.appendMessage(tail);
-			for (const e of entries) session.sessionManager.appendCustomEntry(e.customType, e.data);
+			seed(session.sessionManager);
 
 			const result = await session.compact();
 			return result.summary;
@@ -113,14 +112,47 @@ async function compactSeeded(entries: Array<{ customType: string; data: unknown 
 	}
 }
 
-const read = { customType: "agy-native-event", data: { name: "read_file", status: "completed", path: "/w/src/only-read.ts" } };
-const edit = { customType: "agy-native-event", data: { name: "replace_file_content", status: "completed", path: "/w/src/replaced.ts" } };
-const noise = { customType: "agy-native-event", data: { name: "view_file", status: "completed", path: "/home/x/.gemini/antigravity-acp/brain/0b/.system_generated/steps/4/content.md" } };
+const read: Seed = { customType: "agy-native-event", data: { name: "read_file", status: "completed", path: "/w/src/only-read.ts" } };
+const edit: Seed = { customType: "agy-native-event", data: { name: "replace_file_content", status: "completed", path: "/w/src/replaced.ts" } };
+const noise: Seed = { customType: "agy-native-event", data: { name: "view_file", status: "completed", path: "/home/x/.gemini/antigravity-acp/brain/0b/.system_generated/steps/4/content.md" } };
+
+const nativeEdit = (p: string): Seed => ({ customType: "agy-native-event", data: { name: "edit_file", status: "completed", path: p } });
+
+const section = (summary: string, tag: string): string =>
+	(summary.split(`<${tag}>`)[1]?.split(`</${tag}>`)[0] ?? "").trim();
 
 test("session.compact() lists native reads and edits (#32)", { timeout: 30000 }, async () => {
-	const summary = await compactSeeded([read, edit, noise]);
-	const readSection = summary.split("<read-files>")[1]?.split("</read-files>")[0] ?? "";
-	const modifiedSection = summary.split("<modified-files>")[1]?.split("</modified-files>")[0] ?? "";
-	assert.equal(readSection.trim(), "/w/src/only-read.ts");
-	assert.equal(modifiedSection.trim(), "/w/src/replaced.ts");
+	const summary = await compactSeeded((sm) => {
+		sm.appendMessage(userMessage("summarize this"));
+		for (const e of [read, edit, noise]) sm.appendCustomEntry(e.customType, e.data);
+		// pi's keep-recent budget holds the tail, and a cut pulls the
+		// message-less entries right before it into the kept range; the
+		// middle message keeps the native entries in the summarized span.
+		sm.appendMessage(userMessage("more work"));
+		sm.appendMessage(userMessage("tail"));
+	});
+	assert.equal(section(summary, "read-files"), "/w/src/only-read.ts");
+	assert.equal(section(summary, "modified-files"), "/w/src/replaced.ts");
+});
+
+test("session.compact() lists only the summarized span's native edits after a hook compaction", { timeout: 30000 }, async () => {
+	const summary = await compactSeeded((sm) => {
+		sm.appendMessage(userMessage("old work"));
+		const old = nativeEdit("/w/src/before-previous-compaction.ts");
+		sm.appendCustomEntry(old.customType, old.data);
+		const keptId = sm.appendMessage(userMessage("kept by the trim"));
+		const retained = nativeEdit("/w/src/retained-tail.ts");
+		sm.appendCustomEntry(retained.customType, retained.data);
+		// A downstream trim: hook compactions carry no file-list details, so
+		// pi itself forgets the earlier lists.
+		sm.appendCompaction("trimmed", keptId, 10, undefined, true);
+		sm.appendMessage(userMessage("new work"));
+		const current = nativeEdit("/w/src/current-span.ts");
+		sm.appendCustomEntry(current.customType, current.data);
+		sm.appendMessage(userMessage("more work"));
+		sm.appendMessage(userMessage("tail"));
+		const kept = nativeEdit("/w/src/kept-after-cut.ts");
+		sm.appendCustomEntry(kept.customType, kept.data);
+	});
+	assert.equal(section(summary, "modified-files"), "/w/src/current-span.ts\n/w/src/retained-tail.ts");
 });

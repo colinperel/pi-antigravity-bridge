@@ -444,7 +444,11 @@ export async function registerAskAntigravityTool(
 	 *  prompt text. Level matches DailyLogger: debug is the AGY_DEBUG-only
 	 *  verbose tier; info/warn/error always land. */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void,
+	/** gateDir: the owning session's gate staging dir (approval-hook
+	 *  sessionGateDir); defaults to the per-pid bridge dir. */
+	opts: { gateDir?: string } = {},
 ): Promise<void> {
+	const gateDir = opts.gateDir ?? bridgeMcpConfigDir();
 	// Orphan sweep for the plan-mode reviewer agents (SIGKILL can skip the
 	// run's finally): same pid-marker doctrine as the web delegates.
 	try {
@@ -830,8 +834,8 @@ export async function registerAskAntigravityTool(
 			}
 			// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
 			const gateWanted =
-				resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
-			if (gateWanted && !gateHooksStaged()) {
+				resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions({ cwd: ctx.cwd })) !== "off";
+			if (gateWanted && !gateHooksStaged(gateDir)) {
 				return {
 					content: [
 						{
@@ -983,7 +987,7 @@ export async function registerAskAntigravityTool(
 				timeoutMinutes: timeoutMin,
 				addDirs: [
 					...(contextFile ? [askContextDir()] : []),
-					...(gateWanted ? [bridgeMcpConfigDir()] : []),
+					...(gateWanted ? [gateDir] : []),
 				],
 				extraArgs: extraArgs(),
 				prompt: effectivePrompt,

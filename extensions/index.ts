@@ -16,6 +16,7 @@
 // authentication instructions, patch-cleanup, and session clear. Config persists to
 // <agentDir>/antigravity-bridge/config.json so toggles survive restarts.
 
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -51,7 +52,7 @@ import {
 	type NativeDisplayEvent,
 } from "../src/provider.js";
 import { handoffToast } from "../src/handoff-toast.js";
-import { collectNativeFileOps } from "../src/native-fileops.js";
+import { collectNativeFileOps, compactionSpanEntries } from "../src/native-fileops.js";
 import { preemptParkedTurnForCompaction } from "../src/compaction-preempt.js";
 import { PollRunFolder, type PollRunData } from "../src/poll-fold.js";
 import {
@@ -62,7 +63,13 @@ import {
 	type GatePolicy,
 } from "../src/approval-gate.js";
 import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval-detect.js";
-import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.js";
+import {
+	hookScriptSource,
+	removeGateHooks,
+	sessionGateDir,
+	stageGateHooks,
+	sweepWorkspaceGateGroups,
+} from "../src/approval-hook.js";
 import { StreamDriver } from "../src/driver.js";
 import { AcpDriver } from "../src/acp/driver.js";
 import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.js";
@@ -88,7 +95,7 @@ import { redactText } from "../src/redact.js";
 import { createDailyLogger, type DailyLogger } from "../src/daily-log.js";
 import { registerAskAntigravityTool, toolModelsFromRaw } from "../src/ask-tool.js";
 import { registerWebTools } from "../src/web-tools.js";
-import { bridgeMcpConfigDir, CATALOG_SCOPE_HEADER, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.js";
+import { CATALOG_SCOPE_HEADER, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.js";
 import {
 	registerBridgeServer,
 	healBridgeSuppression,
@@ -232,6 +239,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// at session/new / session/load time.
 	let mcpHandle: BridgeEndpoint | null = null;
 	let currentSessionManager: unknown;
+	// The owning session's cwd (ctx.cwd). pi recreates the runtime for a
+	// resumed session in that session's cwd without chdir-ing the process, so
+	// process.cwd() can name a different checkout than the session's.
+	let sessionCwd: string | undefined;
+	// This session's private approval-gate staging dir: sessions sharing the
+	// process may resolve different gate verdicts (per-workspace detection),
+	// so none may stage into, remove, or load another's hooks file.
+	const gateDir = sessionGateDir(randomBytes(8).toString("hex"));
 	let lastConversationId: string | undefined;
 	let realmSession: RealmSession | null = null;
 	// Loaded model-invocable skill upper bound: Pi's before_agent_start supplies
@@ -313,6 +328,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		"unsupported-server-request", "session-op-timeout", "session-new-retry",
 	]);
 	const streamDriver = new StreamDriver();
+	streamDriver.gateDir = gateDir;
 	// Mirror the stream driver's lifecycle ring into the daily file log
 	// (spawn/exit/abort/stall/recycle). The ACP driver reaches the same file
 	// through acpLog below.
@@ -407,6 +423,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		bin: binary,
 		binArgs: ["acp"],
 		isolateHome: true,
+		gateDir,
 		// Resolved per turn: /agy and AGY_USAGE_ESTIMATE changes apply without
 		// a restart. Without this the driver defaults to "estimate" and the
 		// config knob (incl. "off") is dead.
@@ -778,8 +795,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		try {
 			// Native ACP activity lives only in display entries the summarizer
 			// never sees; fileOps is what carries it into the summary (#32).
-			// Older peer builds may omit branchEntries despite the type (#32).
-			collectNativeFileOps(event.branchEntries ?? [], event.preparation.fileOps);
+			// Only this compaction's span: older entries belong to earlier
+			// summaries. Older peer builds may omit branchEntries despite the type (#32).
+			collectNativeFileOps(
+				compactionSpanEntries(event.branchEntries ?? [], event.preparation.firstKeptEntryId),
+				event.preparation.fileOps,
+			);
 		} catch (err) {
 			fileLog.log("native-fileops-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
@@ -860,6 +881,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pendingCompactionHandoff,
 		hasActiveTool: (name) => pi.getActiveTools().includes(name),
 		engine,
+		cwd: () => sessionCwd,
 		log: fileLog.log.bind(fileLog),
 	});
 
@@ -933,7 +955,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// Note: the active flag below is set regardless of askTool, so
 	// pi-ask-antigravity keeps deferring even then: off means NO delegation
 	// tool from either package, not a fallback to pi-ask-antigravity.
-	if (loadConfig().askTool) await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog));
+	if (loadConfig().askTool) await registerAskAntigravityTool(pi, toolModels, fileLog.log.bind(fileLog), { gateDir });
 	// Web tools are opt-in (config.webTools, default off): Antigravity sessions
 	// already have native web tools; these serve NON-Antigravity providers.
 	if (loadConfig().webTools) registerWebTools(pi, { log: fileLog.log.bind(fileLog) });
@@ -1015,6 +1037,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// privileged API. Started on session_start, torn down on session_shutdown.
 	pi.on("session_start", async (event, ctx) => {
 		currentSessionManager = ctx.sessionManager;
+		sessionCwd = ctx.cwd;
 		realmSession ??= joinRealm();
 		if (ctx.hasUI) activeUi = ctx.ui;
 		// First-run engine picker: ask once, on the first interactive start,
@@ -1227,7 +1250,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		// One resolution per session_start: the staging block below must gate
 		// on the SAME verdict, or a mid-start flip leaves the gate unstaged
 		// while gateUnavailable says pending (every turn refused until restart).
-		const gateMode = resolveGateMode(loadConfig().approvals.gateMode, detectPermissionGateExtensions());
+		const gateMode = resolveGateMode(
+			loadConfig().approvals.gateMode,
+			detectPermissionGateExtensions({ cwd: ctx.cwd }),
+		);
 		clearEligibleSkills();
 		if (mcpHandle) return; // already running (reload re-fires session_start)
 		gateUnavailable = gateMode === "off" ? undefined : "approval gate not staged yet";
@@ -1426,14 +1452,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				// workspace hooks.json, where standalone IDE/CLI sessions load it.
 				// Staging now lives in the session-private add-dir; sweep groups left
 				// behind by dead sessions from the old scheme. Live sessions' and
-				// foreign groups are never touched.
-				if (r.first) {
-					const sweptLegacy = sweepWorkspaceGateGroups(process.cwd());
-					if (sweptLegacy > 0) fileLog.log("approval-workspace-swept", { swept: sweptLegacy }, "info");
-				}
+				// foreign groups are never touched. Each session sweeps its own
+				// workspace: agy loads that workspace's hooks, and a resumed
+				// session's differs from the process cwd.
+				const sweptLegacy = sweepWorkspaceGateGroups(ctx.cwd);
+				if (sweptLegacy > 0) fileLog.log("approval-workspace-swept", { swept: sweptLegacy }, "info");
 				if (mode === "off") {
 					// Gate off: drop this session's private hooks file.
-					const unstaged = removeGateHooks();
+					const unstaged = removeGateHooks(gateDir);
 					if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
 				} else {
 					// Script: per-realm file; 0600 because the realm token is
@@ -1451,9 +1477,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						}),
 						{ mode: 0o600 },
 					);
-					// Private per-realm staging (issue #5 isolation): the gate group goes
-					// into the bridge add-dir that ONLY this process's agy receives.
-					const staged = stageGateHooks(bridgeMcpConfigDir(), {
+					// Private per-session staging (issue #5 isolation): the gate group
+					// goes into the gate dir that ONLY this session's agy receives.
+					const staged = stageGateHooks(gateDir, {
 						port: r.handle.port,
 						token: r.handle.realmToken,
 						scriptPath,
@@ -1469,7 +1495,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					// twin gets the same shellCommandPrefix/shellPath settings pi
 					// gives its own bash (session-level bash-operations overrides
 					// are still not inherited; documented in README).
-					const gateCwd = process.cwd();
+					const gateCwd = ctx.cwd;
 					const bases: Record<string, AnyToolDefinition> = {
 						bash: createBashToolDefinition(gateCwd, bashSettingsOptions(pi)) as unknown as AnyToolDefinition,
 						write: createWriteToolDefinition(gateCwd) as unknown as AnyToolDefinition,
@@ -1819,7 +1845,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					for (const entry of snap.lifecycle.slice(-5)) lines.push(`    ${entry}`);
 				}
 				if (engine === "acp") lines.push("  acp transport: agy acp (shared CLI authentication, isolated MCP home)");
-			if (engine === "acp" && resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off"
+			if (engine === "acp" && resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions({ cwd: cmdCtx.cwd })) !== "off"
 				&& rawCliCheck.status === "ok" && agyVersionVerdict(rawCliCheck.raw, "1.5.12").status === "unsupported") {
 				// Same condition as the session_start wiring warn, surfaced here
 				// because a daily-log-only signal is easy to miss (review S2).

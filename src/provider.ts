@@ -867,6 +867,11 @@ export interface StreamSimpleDeps {
 	 *  read decides (tests); production wiring always passes it so a
 	 *  mid-session config flip cannot move one side of a parked turn. */
 	engine?: "stream-json" | "acp";
+	/** Working directory of the owning pi session (extension `ctx.cwd`).
+	 *  pi does not pass a cwd in stream options, and a resumed session's
+	 *  runtime cwd can differ from `process.cwd()`; omitted in tests, which
+	 *  fall back to the process cwd. */
+	cwd?: () => string | undefined;
 	/** Output-only ACP tool events; persisted as TUI entries, never sent to
 	 *  Antigravity or dispatched through Pi's executable tools. */
 	onNativeEvent?: (event: NativeDisplayEvent) => void;
@@ -2179,6 +2184,8 @@ export interface DriverDeps {
 	pendingCompactionHandoff?: Set<string>;
 	/** Active engine (config), for engine-scoped session keys. */
 	engine: "stream-json" | "acp";
+	/** Owning pi session's working directory (see StreamSimpleDeps). */
+	cwd?: string;
 	/** Live pi-side tool visibility (see StreamSimpleDeps). */
 	hasActiveTool?: (name: string) => boolean;
 	/** Per-provider handoff runtime (see StreamSimpleDeps). */
@@ -2442,7 +2449,7 @@ async function runTurnDriver(
 	const partial = newAssistant(model);
 	const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
 
-	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? deps.cwd ?? process.cwd();
 	const key = sessionKey(options, cwd, deps.engine);
 	// Ephemeral helper calls (pi compaction / branch summarization set
 	// cacheRetention: "none"; cache warming / replay callers set
@@ -4800,6 +4807,7 @@ export function createStreamSimple(
 				// and keying the session as @acp would store a stream
 				// conversationId under the wrong engine scope.
 				engine: selected === deps.acpDriver ? "acp" : "stream-json",
+				cwd: deps.cwd?.(),
 				log: deps.log,
 			});
 		} else {

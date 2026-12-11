@@ -234,6 +234,10 @@ export class StreamDriver implements TurnDriver {
 	 *  close/recycle paths. */
 	stagedHome?: () => string | undefined;
 	releaseStagedHome?: (home: string, childPid: number | undefined) => Promise<void> | void;
+	/** The owning session's gate staging dir (approval-hook sessionGateDir);
+	 *  passed as an extra --add-dir while its hooks file is staged. Defaults
+	 *  to the per-pid bridge dir. */
+	gateDir?: string;
 	#onTurnEnd: ((outcome: TurnOutcome) => void) | undefined;
 	#stats = {
 		spawns: 0,
@@ -459,11 +463,14 @@ export class StreamDriver implements TurnDriver {
 
 		const args: string[] = ["--add-dir", request.cwd];
 		if (home) args.push("--gemini_dir", home);
-		// The bridge dir carries .agents/mcp_config.json (tool bridge) and, when
-		// the approval gate is on, .agents/hooks.json (gate staging). Only this
-		// session's agy ever gets it: standalone IDE/CLI sessions in the
-		// workspace must never load our gate (issue #5 isolation).
-		if (bridgeMcpConfigExists() || gateHooksStaged()) args.push("--add-dir", bridgeMcpConfigDir());
+		// The bridge dir carries .agents/mcp_config.json (tool bridge); the
+		// session's gate dir carries .agents/hooks.json while the approval gate
+		// is on. Only this session's agy ever gets them: standalone IDE/CLI
+		// sessions in the workspace and ungated sibling pi sessions must never
+		// load our gate (issue #5 isolation).
+		if (bridgeMcpConfigExists()) args.push("--add-dir", bridgeMcpConfigDir());
+		const gateDir = this.gateDir ?? bridgeMcpConfigDir();
+		if (gateHooksStaged(gateDir) && !args.includes(gateDir)) args.push("--add-dir", gateDir);
 		args.push("--model", request.model);
 		if (request.effort) args.push("--effort", request.effort);
 		args.push("--mode", request.mode);

@@ -2,6 +2,7 @@
 // display-only entries the summarizer never sees, so their paths are folded
 // into session_before_compact's preparation.fileOps instead.
 
+import { buildSessionProjection } from "@earendil-works/pi-coding-agent";
 import type { CustomEntry, FileOperations, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { NativeDisplayEvent } from "./provider.js";
 
@@ -23,8 +24,10 @@ export function createFileOps(): FileOperations {
 /** Fold agy-native-event entries into fileOps. Only completed non-MCP calls
  *  count; agy's own brain artifacts are internal, not user files. Mutating
  *  tools land in `edited` so computeFileLists keeps their paths out of
- *  read-only; Sets dedupe, so folding across compaction boundaries is safe
- *  (pi's carry-forward re-adds prior lists anyway). */
+ *  read-only. Pass only the span being summarized
+ *  (`compactionSpanEntries`): pi carries earlier lists forward itself, and
+ *  not at all after a hook-provided compaction, so branch-wide folding would
+ *  resurrect pre-compaction paths in every later summary. */
 export function collectNativeFileOps(entries: readonly SessionEntry[], into?: FileOperations): FileOperations {
 	const fileOps = into ?? createFileOps();
 	for (const entry of entries) {
@@ -37,4 +40,18 @@ export function collectNativeFileOps(entries: readonly SessionEntry[], into?: Fi
 		else fileOps.read.add(event.path);
 	}
 	return fileOps;
+}
+
+/** The branch entries a compaction summarizes: everything after the previous
+ *  compaction's checkpoint (its retained tail included) up to, but not
+ *  including, the new first kept entry. Uses pi's own projection, as
+ *  prepareCompaction does, so the span matches the messages pi summarizes
+ *  (split-turn prefix included). An unknown firstKeptEntryId keeps the
+ *  whole post-compaction span. */
+export function compactionSpanEntries(branchEntries: SessionEntry[], firstKeptEntryId: string): SessionEntry[] {
+	const projected = buildSessionProjection(branchEntries).entries;
+	const start =
+		projected.findIndex((e) => e.sourceEntry.type === "compaction" && e.messages.length > 0) + 1;
+	const end = projected.findIndex((e, i) => i >= start && e.sourceEntry.id === firstKeptEntryId);
+	return projected.slice(start, end < 0 ? projected.length : end).map((e) => e.sourceEntry);
 }

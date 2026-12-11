@@ -183,8 +183,17 @@ export interface StageResult {
 	reason?: string;
 }
 
-/** The session-private hooks.json for gate staging (beside the bridge's
- *  mcp_config.json in the per-pid add-dir). */
+/** One pi session's private gate staging dir inside this process's bridge
+ *  dir. Sessions in one process can resolve different gate verdicts (gate
+ *  detection follows each session's workspace), so each stages, removes,
+ *  and delivers only its own hooks file: an ungated sibling can neither
+ *  remove the gate nor inherit it. Removed with the bridge dir. */
+export function sessionGateDir(sessionKey: string): string {
+	return path.join(bridgeMcpConfigDir(), "gates", sessionKey);
+}
+
+/** The session-private hooks.json for gate staging (`dir/.agents/hooks.json`;
+ *  production passes the session's `sessionGateDir`). */
 function gateHooksFile(dir: string = bridgeMcpConfigDir()): string {
 	return path.join(dir, ".agents", "hooks.json");
 }

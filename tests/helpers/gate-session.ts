@@ -44,15 +44,23 @@ export interface GateSession {
 	tools: Map<string, AnyToolDefinition>;
 	home: string;
 	cwd: string;
+	/** The session's own cwd (ctx.cwd); differs from `cwd` (the process
+	 *  cwd) only with `opts.resumedElsewhere`. */
+	sessionCwd: string;
 	providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
 	shutdown: () => Promise<void>;
 }
 
 /** Start one session with the given bridge config and pi settings. `settings`
- *  may be a throwing function to simulate a skewed host. */
+ *  may be a throwing function to simulate a skewed host. `opts.agyScript`
+ *  replaces the fail-fast stub agy body; `opts.resumedElsewhere` gives the
+ *  session its own cwd, apart from the process cwd, as pi does when it
+ *  resumes a session recorded in another directory; `opts.seedSessionCwd`
+ *  writes project files there before the session starts. */
 export async function startSession(
 	config: Record<string, unknown>,
 	settings: { shellCommandPrefix?: string; shellPath?: string } | (() => never),
+	opts: { agyScript?: string; resumedElsewhere?: boolean; seedSessionCwd?: (dir: string) => void } = {},
 ): Promise<GateSession> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gate-"));
 	const agentDir = path.join(dir, "agent");
@@ -61,11 +69,14 @@ export async function startSession(
 	fs.mkdirSync(path.join(agentDir, "antigravity-bridge"), { recursive: true });
 	fs.mkdirSync(home);
 	fs.mkdirSync(workspace);
+	const sessionCwd = opts.resumedElsewhere ? path.join(dir, "session-workspace") : workspace;
+	if (opts.resumedElsewhere) fs.mkdirSync(sessionCwd);
+	opts.seedSessionCwd?.(sessionCwd);
 	fs.writeFileSync(path.join(agentDir, "antigravity-bridge", "config.json"), JSON.stringify(config));
 	// Stub agy: model discovery and version probes fail fast instead of
 	// spawning the real CLI.
 	const agy = path.join(dir, "agy");
-	fs.writeFileSync(agy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	fs.writeFileSync(agy, opts.agyScript ?? "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 	const prevEnvs = [...AGY_ENV_KEYS, ...SCRATCH_ENV_KEYS].map((k) => [k, process.env[k]] as const);
 	const prevCwd = process.cwd();
 	for (const k of AGY_ENV_KEYS) delete process.env[k];
@@ -100,7 +111,7 @@ export async function startSession(
 	const ctx = nooped({
 		hasUI: false,
 		mode: "print",
-		cwd: workspace,
+		cwd: sessionCwd,
 		isProjectTrusted: () => false,
 		sessionManager: { getEntries: () => [] },
 	});
@@ -126,7 +137,7 @@ export async function startSession(
 		}
 		throw err;
 	}
-	return { tools, home, cwd: workspace, providerDef, shutdown: runShutdown };
+	return { tools, home, cwd: workspace, sessionCwd, providerDef, shutdown: runShutdown };
 }
 
 export function globalBridgeEntry(home: string): string {

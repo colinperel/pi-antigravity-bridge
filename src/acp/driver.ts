@@ -46,6 +46,8 @@ export interface AcpDriverOptions {
 	binArgs?: string[] | (() => string[]);
 	/** Native agy only: isolate inherited global MCP from other pi sessions. */
 	isolateHome?: boolean;
+	/** The owning session's gate staging dir (see AcpConnectionOptions). */
+	gateDir?: string;
 	extraEnv?: Record<string, string>;
 	/** Bridge registration for session/new AND session/load. Receives an opaque
 	 *  per-connection scope token so the bridge can attribute MCP `tools/list`
@@ -793,6 +795,7 @@ export class AcpDriver implements TurnDriver {
 			bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin,
 			binArgs: typeof this.#opts.binArgs === "function" ? this.#opts.binArgs() : this.#opts.binArgs,
 			isolateHome: this.#opts.isolateHome,
+			gateDir: this.#opts.gateDir,
 			extraEnv: this.#opts.extraEnv,
 			cwd: request.cwd,
 			mcpServers: this.#opts.mcpServers,

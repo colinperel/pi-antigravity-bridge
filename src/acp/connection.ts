@@ -51,6 +51,10 @@ export interface AcpConnectionOptions {
 	binArgs?: string[];
 	/** Native agy only: filter per-pid bridges out of inherited global MCP. */
 	isolateHome?: boolean | { geminiHome?: string; parentDir?: string };
+	/** The owning session's gate staging dir (approval-hook sessionGateDir),
+	 *  merged into the isolated home at start. Defaults to the per-pid
+	 *  bridge dir. */
+	gateDir?: string;
 	extraEnv?: Record<string, string>;
 	log: (msg: string, data?: unknown) => void;
 	/** Verified `session/update` payloads (post-suppression). */
@@ -194,7 +198,7 @@ export class AcpConnection {
 			// the staged home: release it and rethrow so the turn fails closed
 			// the same way a spawn failure does.
 			try {
-				mergeGateGroupIntoAcpHome(this.#stagedHome);
+				mergeGateGroupIntoAcpHome(this.#stagedHome, this.#opts.gateDir);
 			} catch (err) {
 				this.#releaseHome();
 				throw err;

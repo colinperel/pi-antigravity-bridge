@@ -67,6 +67,7 @@ async function startupNotes(agentDir: string): Promise<string[]> {
 		const ctx = nooped({
 			hasUI: true,
 			mode: "tui",
+			cwd: agentDir,
 			ui: nooped({ notify: (message: string) => notes.push(message) }),
 			sessionManager: { getEntries: () => [] },
 		});
