@@ -1570,14 +1570,13 @@ test("provider: continuation reentry and stranded redelivery carry original disp
 		rotateSessionOnCompaction,
 		sessionKey,
 		ToolRoundTrips,
-		WrapperReplay,
 	} = await import("../src/provider.js");
 
 	const p = tmpStorePath();
 	const store = new SessionStore(p);
 	const peer = new SessionStore(p);
 	const cwd = path.dirname(p);
-	const key = sessionKey({ sessionId: "sid-epoch" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-epoch" }, cwd, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -1635,7 +1634,6 @@ test("provider: continuation reentry and stranded redelivery carry original disp
 		store,
 		driver: driver1,
 		roundTrips: roundTrips1,
-		replay: new WrapperReplay(),
 	});
 
 	// Pass 1 dispatches at epoch 0 and parks on a bridged tool call.
@@ -1716,7 +1714,7 @@ test("provider: continuation reentry and stranded redelivery carry original disp
 		},
 	};
 	// Simulate an escalated call captured at epoch 1 (before peer clears to epoch 2).
-	activeHandle = { id: "h-esc", outcome: Promise.resolve({}), next: async () => null, pushExternal() {} };
+	activeHandle = { id: "h-esc", outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */, next: async () => null, pushExternal() {} };
 	const escPromise = roundTrips2.onToolCall("call-esc-1", "bash", { command: "sleep 1" }, new AbortController().signal);
 	const escAck = await escPromise;
 	assert.equal("escalated" in escAck && escAck.escalated, true);
@@ -1733,7 +1731,6 @@ test("provider: continuation reentry and stranded redelivery carry original disp
 		store,
 		driver: driver2,
 		roundTrips: roundTrips2,
-		replay: new WrapperReplay(),
 	});
 	// A fresh user-only prompt after clear must NOT be hijacked into conv-pre-clear-strand.
 	const freshAfterClear = await streamSimple2(
@@ -1798,7 +1795,6 @@ test("provider: continuation reentry and stranded redelivery carry original disp
 		store,
 		driver: driver3,
 		roundTrips: new ToolRoundTrips(driver3),
-		replay: new WrapperReplay(),
 		pendingCompactionHandoff: handoff,
 	});
 	const oldTurnStream = streamSimple3(
@@ -1981,12 +1977,12 @@ test("SessionStore: retry compaction preserves unpinned post-clear write when fo
 });
 
 test("provider: fresh TurnHandle wrappers preserve dispatch fence across bridge and approval parks", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const p = tmpStorePath();
 	const store = new SessionStore(p);
 	const peer = new SessionStore(p);
 	const cwd = path.dirname(p);
-	const key = sessionKey({ sessionId: "sid-wrapper" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-wrapper" }, cwd, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -2051,7 +2047,6 @@ test("provider: fresh TurnHandle wrappers preserve dispatch fence across bridge 
 		store,
 		driver,
 		roundTrips,
-		replay: new WrapperReplay(),
 	});
 
 	// Turn dispatches at epoch 0.
@@ -2093,11 +2088,11 @@ test("provider: fresh TurnHandle wrappers preserve dispatch fence across bridge 
 });
 
 test("provider: local clearNow waiting on lock fences handoff turn without consuming re-armed handoff", async () => {
-	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const p = tmpStorePath();
 	const store = new SessionStore(p, { lockTimeoutMs: 5_000, lockStaleMs: 10_000 });
 	const cwd = path.dirname(p);
-	const key = sessionKey({ sessionId: "sid-opt" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-opt" }, cwd, "acp");
 	const handoff = new Set<string>();
 	const model = {
 		id: "gemini-3-flash",
@@ -2161,7 +2156,6 @@ test("provider: local clearNow waiting on lock fences handoff turn without consu
 		store,
 		driver,
 		roundTrips: new ToolRoundTrips(driver),
-		replay: new WrapperReplay(),
 		pendingCompactionHandoff: handoff,
 	});
 	await streamSimple(
@@ -2181,11 +2175,11 @@ test("provider: local clearNow waiting on lock fences handoff turn without consu
 });
 
 test("provider: ordinary in-flight turn respects mid-turn rotation without restoring old conversation", async () => {
-	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const p = tmpStorePath();
 	const store = new SessionStore(p);
 	const cwd = path.dirname(p);
-	const key = sessionKey({ sessionId: "sid-rot-ordinary" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-rot-ordinary" }, cwd, "acp");
 	const handoff = new Set<string>();
 	const model = {
 		id: "gemini-3-flash",
@@ -2228,7 +2222,6 @@ test("provider: ordinary in-flight turn respects mid-turn rotation without resto
 		store,
 		driver,
 		roundTrips: new ToolRoundTrips(driver),
-		replay: new WrapperReplay(),
 		pendingCompactionHandoff: handoff,
 	});
 	const s = streamSimple(
@@ -2251,11 +2244,11 @@ test("provider: ordinary in-flight turn respects mid-turn rotation without resto
 });
 
 test("provider: fails turn visibly on session store read EIO instead of overwriting existing binding", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const p = tmpStorePath();
 	const store = new SessionStore(p);
 	const cwd = path.dirname(p);
-	const key = sessionKey({ sessionId: "sid-eio" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-eio" }, cwd, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -2295,7 +2288,6 @@ test("provider: fails turn visibly on session store read EIO instead of overwrit
 		store,
 		driver,
 		roundTrips: new ToolRoundTrips(driver),
-		replay: new WrapperReplay(),
 	});
 
 	const origReadSync = fs.readFileSync.bind(fs);
@@ -2500,7 +2492,7 @@ test("SessionStore: failure on old canonical target does not reject replacement 
 });
 
 test("provider: stranded redelivery keeps each result's conversation and fence together across store repoint", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-strand-repoint-"));
 	createdTmpRoots.push(dir);
 	const dirA = path.join(dir, "store-a");
@@ -2516,7 +2508,7 @@ test("provider: stranded redelivery keeps each result's conversation and fence t
 	const storePath = path.join(linkDir, "sessions.json");
 
 	const store = new SessionStore(storePath);
-	const key = sessionKey({ sessionId: "sid-strand-repoint" }, dir, "stream-json");
+	const key = sessionKey({ sessionId: "sid-strand-repoint" }, dir, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -2564,7 +2556,6 @@ test("provider: stranded redelivery keeps each result's conversation and fence t
 		store,
 		driver,
 		roundTrips,
-		replay: new WrapperReplay(),
 	});
 
 	// Escalation 1 on Store A (convA).
@@ -2572,7 +2563,7 @@ test("provider: stranded redelivery keeps each result's conversation and fence t
 	const fenceA = store.currentFence();
 	driver.activeHandle = {
 		id: "live-a",
-		outcome: new Promise(() => {}),
+		outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */,
 		next: async () => null,
 		pushExternal() {},
 	};
@@ -2588,7 +2579,7 @@ test("provider: stranded redelivery keeps each result's conversation and fence t
 	assert.notEqual(fenceA.target, fenceB.target);
 	driver.activeHandle = {
 		id: "live-b",
-		outcome: new Promise(() => {}),
+		outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */,
 		next: async () => null,
 		pushExternal() {},
 	};
@@ -2637,11 +2628,11 @@ test("provider: stranded redelivery keeps each result's conversation and fence t
 });
 
 test("provider: pre-compaction escalation settling after handoff does not delete the new bound conversation", async () => {
-	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const p = tmpStorePath();
 	const store = new SessionStore(p);
 	const cwd = path.dirname(p);
-	const key = sessionKey({ sessionId: "sid-precomp-redeliv" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-precomp-redeliv" }, cwd, "acp");
 	const handoff = new Set<string>();
 	const model = {
 		id: "gemini-3-flash",
@@ -2690,7 +2681,6 @@ test("provider: pre-compaction escalation settling after handoff does not delete
 		store,
 		driver,
 		roundTrips,
-		replay: new WrapperReplay(),
 		pendingCompactionHandoff: handoff,
 	});
 
@@ -2700,7 +2690,7 @@ test("provider: pre-compaction escalation settling after handoff does not delete
 	const fenceA = store.currentFence();
 	driver.activeHandle = {
 		id: "live-old",
-		outcome: new Promise(() => {}),
+		outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */,
 		next: async () => null,
 		pushExternal() {},
 	};
@@ -2742,12 +2732,12 @@ test("provider: pre-compaction escalation settling after handoff does not delete
 });
 
 test("stranded sweep never combines an unstamped escalation from another turn with a stamped conversation on the same fence", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const storePath = tmpStorePath();
 	const dir = path.dirname(storePath);
 	const store = new SessionStore(storePath);
 	const cwd = dir;
-	const key = sessionKey({ sessionId: "sid-unstamped-mix" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-unstamped-mix" }, cwd, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -2795,7 +2785,6 @@ test("stranded sweep never combines an unstamped escalation from another turn wi
 		store,
 		driver,
 		roundTrips,
-		replay: new WrapperReplay(),
 	});
 
 	store.getChecked(key);
@@ -2804,7 +2793,7 @@ test("stranded sweep never combines an unstamped escalation from another turn wi
 	// Escalation A on turn A: stamped with convA.
 	driver.activeHandle = {
 		id: "live-a",
-		outcome: new Promise(() => {}),
+		outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */,
 		next: async () => null,
 		pushExternal() {},
 	};
@@ -2876,13 +2865,13 @@ test("stranded sweep never combines an unstamped escalation from another turn wi
 });
 
 test("pre-compaction redelivery that parks on a second tool call preserves fresh binding on continuation", async () => {
-	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const storePath = tmpStorePath();
 	const dir = path.dirname(storePath);
 	const store = new SessionStore(storePath);
 	const handoff = new Set<string>();
 	const cwd = dir;
-	const key = sessionKey({ sessionId: "sid-redeliv-park" }, cwd, "stream-json");
+	const key = sessionKey({ sessionId: "sid-redeliv-park" }, cwd, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -2972,7 +2961,6 @@ test("pre-compaction redelivery that parks on a second tool call preserves fresh
 		store,
 		driver,
 		roundTrips,
-		replay: new WrapperReplay(),
 		pendingCompactionHandoff: handoff,
 	});
 
@@ -2980,7 +2968,7 @@ test("pre-compaction redelivery that parks on a second tool call preserves fresh
 	store.set(key, { conversationId: "old", lastStepIdx: 1, lastMessageCount: 2 });
 	await store.flush();
 	const fenceOld = store.currentFence();
-	const oldHandle = { id: "old-live", outcome: new Promise(() => {}), next: async () => null, pushExternal() {} };
+	const oldHandle = { id: "old-live", outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */, next: async () => null, pushExternal() {} };
 	liveTurn = { id: "old-live", outcome: oldHandle.outcome, resolveOutcome: () => {}, queue: [], waiters: [] };
 	const ack1 = await roundTrips.onToolCall("call-1", "slow", { path: "old.ts" }, new AbortController().signal);
 	assert.equal("escalated" in ack1 && ack1.escalated, true);
@@ -3045,7 +3033,7 @@ test("pre-compaction redelivery that parks on a second tool call preserves fresh
 });
 
 test("failed-park tombstone preserves destination metadata and is never delivered into a repointed store", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const dir = path.dirname(tmpStorePath());
 	const dirA = path.join(dir, "storeA");
 	const dirB = path.join(dir, "storeB");
@@ -3055,7 +3043,7 @@ test("failed-park tombstone preserves destination metadata and is never delivere
 	fs.symlinkSync(dirA, linkDir);
 	const linkPath = path.join(linkDir, "sessions.json");
 	const store = new SessionStore(linkPath);
-	const key = sessionKey({ sessionId: "sid-dead-repoint" }, dir, "stream-json");
+	const key = sessionKey({ sessionId: "sid-dead-repoint" }, dir, "acp");
 	const model = {
 		id: "gemini-3-flash",
 		name: "Gemini 3 Flash",
@@ -3110,7 +3098,6 @@ test("failed-park tombstone preserves destination metadata and is never delivere
 		store,
 		driver,
 		roundTrips,
-		replay: new WrapperReplay(),
 	});
 
 	// Park a bridged read in A, then abort its park to create a tombstone.
@@ -3228,7 +3215,7 @@ test("repaired target runs a newly queued clearNow while another target is finis
 });
 
 test("rejected tombstone is excluded from outbound digest and ACP sync history, and only suppresses resume on current tail", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r9-tomb-hist-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	const prevHandoff = process.env.AGY_HANDOFF;
@@ -3238,7 +3225,7 @@ test("rejected tombstone is excluded from outbound digest and ACP sync history, 
 	try {
 		for (const mode of ["digest", "sync"] as const) {
 			process.env.AGY_HANDOFF = mode;
-			const engine = mode === "sync" ? "acp" : "stream-json";
+			const engine = "acp";
 			const storePath = path.join(cwd, `sessions-${mode}.json`);
 			const store = new SessionStore(storePath);
 			const key = sessionKey({ sessionId: `sid-r9-tomb-${mode}` }, cwd, engine);
@@ -3308,10 +3295,7 @@ test("rejected tombstone is excluded from outbound digest and ACP sync history, 
 				entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 				store,
 				driver,
-				acpDriver: mode === "sync" ? driver : undefined,
 				roundTrips,
-				replay: new WrapperReplay(),
-				engine,
 			});
 			const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -3384,11 +3368,11 @@ test("rejected tombstone is excluded from outbound digest and ACP sync history, 
 });
 
 test("stranded escalation for old conversation A never hijacks a fresh user-only prompt for rebound conversation B", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r9-foreign-user-"));
 	try {
 		const store = new SessionStore(path.join(cwd, "sessions.json"));
-		const key = sessionKey({ sessionId: "sid-r9-foreign-user" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r9-foreign-user" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: 0, lastMessageCount: 1 });
 		await store.flush();
 
@@ -3446,7 +3430,6 @@ test("stranded escalation for old conversation A never hijacks a fresh user-only
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 		const res = await streamSimple(
@@ -3470,7 +3453,7 @@ test("stranded escalation for old conversation A never hijacks a fresh user-only
 });
 
 test("dispatch metadata uses confirmed backend binding B (not requested A) when session load creates a fresh conversation", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r9-confirmed-owner-"));
 	try {
 		const store = new SessionStore(path.join(cwd, "sessions.json"));
@@ -3528,10 +3511,7 @@ test("dispatch metadata uses confirmed backend binding B (not requested A) when 
 			entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 			store,
 			driver,
-			acpDriver: driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "acp",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -3558,11 +3538,11 @@ test("dispatch metadata uses confirmed backend binding B (not requested A) when 
 });
 
 test("unanchored sweep leaves unstamped escalation unclaimed when conversation A is bound on the same store fence", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r9-unstamped-"));
 	try {
 		const store = new SessionStore(path.join(cwd, "sessions.json"));
-		const key = sessionKey({ sessionId: "sid-r9-unstamped" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r9-unstamped" }, cwd, "acp");
 		const dispatched: Array<{ conversationId: string | null; prompt: string }> = [];
 		let activeHandle: any = {
 			id: "turn-unknown",
@@ -3610,7 +3590,6 @@ test("unanchored sweep leaves unstamped escalation unclaimed when conversation A
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 		const res = await streamSimple(
@@ -3630,13 +3609,13 @@ test("unanchored sweep leaves unstamped escalation unclaimed when conversation A
 });
 
 test("SessionStore locked merge and provider turn writes respect per-key rotation by another SessionStore instance", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r9-per-key-rot-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store1 = new SessionStore(storePath);
 		const store2 = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r9-rot" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r9-rot" }, cwd, "acp");
 
 		store1.set(key, { conversationId: "conv-A", lastStepIdx: 0, lastMessageCount: 1 });
 		await store1.flush();
@@ -3669,7 +3648,6 @@ test("SessionStore locked merge and provider turn writes respect per-key rotatio
 			store: store1,
 			driver,
 			roundTrips: new ToolRoundTrips(driver),
-			replay: new WrapperReplay(),
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 		const turnAPromise = streamSimple(
@@ -3720,7 +3698,7 @@ test("SessionStore locked merge and provider turn writes respect per-key rotatio
 });
 
 test("SessionStore fails closed on invalid or truncated JSON without starting fresh or overwriting the file", async () => {
-	const { createStreamSimple, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r9-corrupt-json-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
@@ -3749,7 +3727,6 @@ test("SessionStore fails closed on invalid or truncated JSON without starting fr
 			store,
 			driver,
 			roundTrips: new ToolRoundTrips(driver),
-			replay: new WrapperReplay(),
 		});
 		const res = await streamSimple(
 			{ id: "gemini-flash", provider: "antigravity", api: "agy-bridge" } as any,
@@ -3779,13 +3756,13 @@ test("SessionStore fails closed on invalid or truncated JSON without starting fr
 });
 
 test("parked turn carries originating expectedStoreConv across reentry so peer rebind B survives A completion", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r10-park-expected-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peerStore = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r10-park" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r10-park" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: 0, lastMessageCount: 1 });
 		await store.flush();
 
@@ -3835,7 +3812,6 @@ test("parked turn carries originating expectedStoreConv across reentry so peer r
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -3880,13 +3856,13 @@ test("parked turn carries originating expectedStoreConv across reentry so peer r
 });
 
 test("unbound key (peer unbind or compaction latch) never hijacks or drops current user prompt for stamped strand A", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r10-unbound-strand-"));
 	try {
 		for (const withCompactionLatch of [false, true]) {
 			const storePath = path.join(cwd, `sessions-${withCompactionLatch}.json`);
 			const store = new SessionStore(storePath);
-			const key = sessionKey({ sessionId: `sid-r10-unbound-${withCompactionLatch}` }, cwd, "stream-json");
+			const key = sessionKey({ sessionId: `sid-r10-unbound-${withCompactionLatch}` }, cwd, "acp");
 			const dispatched: Array<{ conversationId: string | null; prompt: string }> = [];
 			let activeHandle: any = {
 				id: "turn-a",
@@ -3940,7 +3916,6 @@ test("unbound key (peer unbind or compaction latch) never hijacks or drops curre
 				store,
 				driver,
 				roundTrips,
-				replay: new WrapperReplay(),
 				pendingCompactionHandoff: handoff,
 			});
 			const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
@@ -3965,7 +3940,7 @@ test("unbound key (peer unbind or compaction latch) never hijacks or drops curre
 });
 
 test("live continuation after clear and rebind A->B never delivers steered user text or image to old conversation A", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r10-steer-foreign-"));
 	try {
 		const store = new SessionStore(path.join(cwd, "sessions.json"));
@@ -4029,10 +4004,7 @@ test("live continuation after clear and rebind A->B never delivers steered user 
 			entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 			store,
 			driver,
-			acpDriver: driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "acp",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -4094,7 +4066,7 @@ test("live continuation after clear and rebind A->B never delivers steered user 
 });
 
 test("rejected foreign escalation result is excluded from outbound digest and ACP sync history", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r10-esc-hist-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	const prevHandoff = process.env.AGY_HANDOFF;
@@ -4104,7 +4076,7 @@ test("rejected foreign escalation result is excluded from outbound digest and AC
 	try {
 		for (const mode of ["digest", "sync"] as const) {
 			process.env.AGY_HANDOFF = mode;
-			const engine = mode === "sync" ? "acp" : "stream-json";
+			const engine = "acp";
 			const store = new SessionStore(path.join(cwd, `sessions-${mode}.json`));
 			const key = sessionKey({ sessionId: `sid-r10-esc-hist-${mode}` }, cwd, engine);
 			const dispatched: Array<{ prompt: string; contextText: string }> = [];
@@ -4168,10 +4140,7 @@ test("rejected foreign escalation result is excluded from outbound digest and AC
 				entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 				store,
 				driver,
-				acpDriver: mode === "sync" ? driver : undefined,
 				roundTrips,
-				replay: new WrapperReplay(),
-				engine,
 			});
 			const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 			const res = await streamSimple(
@@ -4204,7 +4173,7 @@ test("rejected foreign escalation result is excluded from outbound digest and AC
 });
 
 test("fresh activeHandle wrappers match by outcome identity and post-outcome lateHandle captures confirmed onSessionBound id", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r10-wrapper-late-"));
 	try {
 		// 1) Fresh wrapper returned on every activeHandle getter read, sharing outcome.
@@ -4317,10 +4286,7 @@ test("fresh activeHandle wrappers match by outcome identity and post-outcome lat
 			entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 			store,
 			driver,
-			acpDriver: driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "acp",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -4365,7 +4331,7 @@ test("fresh activeHandle wrappers match by outcome identity and post-outcome lat
 });
 
 test("provider: dead tombstone from ACP load-fallback redelivery delivers to confirmed owner B, not requested A", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r11-tombstone-owner-"));
 	try {
 		const store = new SessionStore(path.join(cwd, "sessions.json"));
@@ -4447,15 +4413,12 @@ test("provider: dead tombstone from ACP load-fallback redelivery delivers to con
 			entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 			store,
 			driver,
-			acpDriver: driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "acp",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
 		// Seed a stranded escalation for conv-A so pass 1 is a foreign redelivery requesting conv-A.
-		const seedHandle: any = { id: "seed-A", outcome: new Promise(() => {}), next: async () => null, pushExternal() {} };
+		const seedHandle: any = { id: "seed-A", outcome: Promise.resolve({ status: "OK", response: "", finished: true, aborted: false }) /* ended cleanly (review R6) */, next: async () => null, pushExternal() {} };
 		activeHandle = seedHandle;
 		const seedAck = await roundTrips.onToolCall("seed-A", "bash", {}, new AbortController().signal);
 		assert.equal("escalated" in seedAck && seedAck.escalated, true);
@@ -4480,7 +4443,7 @@ test("provider: dead tombstone from ACP load-fallback redelivery delivers to con
 		roundTrips.failAll("turn died");
 		await parkB;
 		activeHandle = null;
-		resolveTurn1({ status: "ERROR", response: "", conversationId: "conv-B", finished: true, aborted: false });
+		resolveTurn1({ status: "OK", response: "", conversationId: "conv-B", finished: true, aborted: false }); // Review R6: only a cleanly completed owner redelivers on its own.
 
 		// Pass 2: toolResult for call-B arrives while store is bound to conv-B -> must deliver to confirmed owner conv-B, never conv-A.
 		const p2 = await streamSimple(
@@ -4504,12 +4467,12 @@ test("provider: dead tombstone from ACP load-fallback redelivery delivers to con
 });
 
 test("provider: queued user prompt arriving alongside pending escalated result after peer unbind dispatches fresh without leaking old result", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r11-unbind-prompt-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r11-unbind-prompt" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r11-unbind-prompt" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -4588,8 +4551,6 @@ test("provider: queued user prompt arriving alongside pending escalated result a
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -4639,12 +4600,12 @@ test("provider: queued user prompt arriving alongside pending escalated result a
 });
 
 test("provider: result-only redelivery after peer unbind delivers to A without rebinding the empty key", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r11-unbind-rebind-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r11-unbind-rebind" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r11-unbind-rebind" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -4720,8 +4681,6 @@ test("provider: result-only redelivery after peer unbind delivers to A without r
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -4788,12 +4747,12 @@ test("provider: result-only redelivery after peer unbind delivers to A without r
 });
 
 test("provider: live continuation after peer unbind routes queued steer to a fresh conversation without leaking A's result", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r12-live-unbind-steer-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r12-live-unbind-steer" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r12-live-unbind-steer" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -4865,8 +4824,6 @@ test("provider: live continuation after peer unbind routes queued steer to a fre
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -4926,14 +4883,14 @@ test("provider: live continuation after peer unbind routes queued steer to a fre
 });
 
 test("provider: steer preceding second park's toolResult after peer unbind routes independently to fresh conversation", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	for (const c2AlreadyPolled of [false, true]) {
 		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `agy-r12-two-park-${c2AlreadyPolled}-`));
 		try {
 			const storePath = path.join(cwd, "sessions.json");
 			const store = new SessionStore(storePath);
 			const sid = `sid-r12-two-park-${c2AlreadyPolled}`;
-			const key = sessionKey({ sessionId: sid }, cwd, "stream-json");
+			const key = sessionKey({ sessionId: sid }, cwd, "acp");
 			store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 			await store.flush();
 
@@ -5009,8 +4966,7 @@ test("provider: steer preceding second park's toolResult after peer unbind route
 				store,
 				driver,
 				roundTrips,
-				replay: new WrapperReplay(),
-				engine: "stream-json",
+
 			});
 			const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5099,7 +5055,7 @@ test("provider: steer preceding second park's toolResult after peer unbind route
 });
 
 test("provider: fast non-escalated parks on A exclude earlier results and still route detached steer on non-aborted ERROR from A", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const prevDigest = process.env.AGY_DIGEST;
 	const prevSys = process.env.AGY_SYSTEM_PROMPT;
 	process.env.AGY_DIGEST = "1";
@@ -5111,7 +5067,7 @@ test("provider: fast non-escalated parks on A exclude earlier results and still 
 				const storePath = path.join(cwd, "sessions.json");
 				const store = new SessionStore(storePath);
 				const sid = `sid-r13-fast-parks-${aEnd}`;
-				const key = sessionKey({ sessionId: sid }, cwd, "stream-json");
+				const key = sessionKey({ sessionId: sid }, cwd, "acp");
 				store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 				await store.flush();
 
@@ -5183,8 +5139,7 @@ test("provider: fast non-escalated parks on A exclude earlier results and still 
 					store,
 					driver,
 					roundTrips,
-					replay: new WrapperReplay(),
-					engine: "stream-json",
+
 				});
 				const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5274,13 +5229,13 @@ test("provider: fast non-escalated parks on A exclude earlier results and still 
 	}
 });
 
-test("provider: detached steer dispatch rejects stream-json silent-drop without persisting binding", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+test("provider: detached ACP steer failure does not persist a binding", async () => {
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-r13-detached-silent-drop-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r13-silent-drop" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r13-silent-drop" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -5328,10 +5283,9 @@ test("provider: detached steer dispatch rejects stream-json silent-drop without 
 				return {
 					id: "turn-silent-drop",
 					outcome: Promise.resolve({
-						status: "OK",
+						status: "ERROR", error: "setup failed", promptAttempted: false,
 						response: "",
 						conversationId: "conv-NEW-DROPPED",
-						modelOutputSeen: false,
 						finished: true,
 						aborted: false,
 					}),
@@ -5349,8 +5303,6 @@ test("provider: detached steer dispatch rejects stream-json silent-drop without 
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5395,7 +5347,7 @@ test("provider: detached steer dispatch rejects stream-json silent-drop without 
 });
 
 test("provider: detached ACP steer to rebound B supplies fresh-session fallback with system prompt and filtered digest", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const { normalizeContext } = await import("@earendil-works/pi-ai");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r13-acp-fallback-"));
 	const prevDigest = process.env.AGY_DIGEST;
@@ -5464,10 +5416,7 @@ test("provider: detached ACP steer to rebound B supplies fresh-session fallback 
 			entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 			store,
 			driver,
-			acpDriver: driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "acp",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5484,7 +5433,10 @@ test("provider: detached ACP steer to rebound B supplies fresh-session fallback 
 		await t1P;
 
 		await store.clearNow();
-		store.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0 });
+		// B carries a system-prompt claim (issue #45 port): the detached steer
+		// is not a plain turn, so its settle must keep B's baseline and count.
+		const bHash = "b".repeat(64);
+		store.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0, systemPromptHash: bHash, systemPromptUpdates: 2 });
 		await store.flush();
 
 		const contP = streamSimple(
@@ -5515,6 +5467,11 @@ test("provider: detached ACP steer to rebound B supplies fresh-session fallback 
 		assert.match(steerReq.fallback.prompt, /STEER_TO_B/);
 		assert.match(steerReq.fallback.contextBlock?.text ?? "", /PRIOR_USER_CTX/);
 		assert.doesNotMatch(steerReq.fallback.contextBlock?.text ?? "", /FOREIGN_TOOL_RESULT_A/);
+		await store.flush();
+		const rec = store.get(key);
+		assert.equal(rec?.conversationId, "conv-B");
+		assert.equal(rec?.systemPromptHash, bHash, "the steer settle keeps B's system prompt baseline");
+		assert.equal(rec?.systemPromptUpdates, 2, "the steer settle keeps B's update count");
 	} finally {
 		if (prevDigest === undefined) delete process.env.AGY_DIGEST;
 		else process.env.AGY_DIGEST = prevDigest;
@@ -5525,7 +5482,7 @@ test("provider: detached ACP steer to rebound B supplies fresh-session fallback 
 });
 
 test("provider: resolvedOrigins retains provenance past 64 fast parks so earliest foreign result stays excluded", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r14-65-parks-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	process.env.AGY_DIGEST = "on";
@@ -5533,7 +5490,7 @@ test("provider: resolvedOrigins retains provenance past 64 fast parks so earlies
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r14-65-parks" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r14-65-parks" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -5593,8 +5550,6 @@ test("provider: resolvedOrigins retains provenance past 64 fast parks so earlies
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5645,7 +5600,7 @@ test("provider: resolvedOrigins retains provenance past 64 fast parks so earlies
 });
 
 test("provider: failed detached steer preceding final toolResult remains retryable on the same transcript", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r14-retry-detached-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	process.env.AGY_DIGEST = "on";
@@ -5653,7 +5608,7 @@ test("provider: failed detached steer preceding final toolResult remains retryab
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r14-retry-detached" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r14-retry-detached" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -5701,12 +5656,11 @@ test("provider: failed detached steer preceding final toolResult remains retryab
 					return {
 						id: "turn-drop",
 						outcome: Promise.resolve({
-							status: "OK",
+							status: "ERROR", error: "setup failed", promptAttempted: false,
 							response: "",
 							conversationId: "conv-DROP",
 							finished: true,
 							aborted: false,
-							modelOutputSeen: false,
 						}),
 						next: async () => null,
 						pushExternal() {},
@@ -5720,7 +5674,6 @@ test("provider: failed detached steer preceding final toolResult remains retryab
 						conversationId: "conv-RETRY",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -5736,8 +5689,6 @@ test("provider: failed detached steer preceding final toolResult remains retryab
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5795,13 +5746,13 @@ test("provider: failed detached steer preceding final toolResult remains retryab
 });
 
 test("provider: detached steer emits outcome-only response even after old conversation A streamed text", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r14-outcome-text-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r14-outcome-text" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r14-outcome-text" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -5853,7 +5804,6 @@ test("provider: detached steer emits outcome-only response even after old conver
 						conversationId: "conv-B",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -5869,8 +5819,6 @@ test("provider: detached steer emits outcome-only response even after old conver
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -5923,7 +5871,7 @@ test("provider: detached steer emits outcome-only response even after old conver
 });
 
 test("provider: consumed or evicted failed-park tombstones still exclude A's tool results after peer rebind A->B", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r15-tombstone-origin-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	process.env.AGY_DIGEST = "on";
@@ -5931,7 +5879,7 @@ test("provider: consumed or evicted failed-park tombstones still exclude A's too
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r15-tombstone-origin" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r15-tombstone-origin" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -5982,7 +5930,6 @@ test("provider: consumed or evicted failed-park tombstones still exclude A's too
 						conversationId: req.conversationId ?? "conv-B",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -5998,8 +5945,6 @@ test("provider: consumed or evicted failed-park tombstones still exclude A's too
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6016,7 +5961,7 @@ test("provider: consumed or evicted failed-park tombstones still exclude A's too
 		await park1.catch(() => {});
 		activeHandle = null;
 		pushA(null);
-		resolveA({ status: "ERROR", error: "died", conversationId: "conv-A", finished: true, aborted: false });
+		resolveA({ status: "OK", response: "", conversationId: "conv-A", finished: true, aborted: false }); // Review R6: only a cleanly completed owner redelivers on its own.
 
 		// Turn 2 consumes the tombstone and redelivers c1's result to conv-A.
 		const afterRedeliverMsgs: any[] = [
@@ -6059,12 +6004,12 @@ test("provider: consumed or evicted failed-park tombstones still exclude A's too
 });
 
 test("provider: unreadable store during detached steer errors retryably and preserves steer for retry after repair", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r15-corrupt-store-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r15-corrupt-store" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r15-corrupt-store" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -6115,7 +6060,6 @@ test("provider: unreadable store during detached steer errors retryably and pres
 						conversationId: "conv-REPAIRED",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -6131,8 +6075,6 @@ test("provider: unreadable store during detached steer errors retryably and pres
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6185,7 +6127,7 @@ test("provider: unreadable store during detached steer errors retryably and pres
 });
 
 test("provider: pendingDetachedSteers discards saved steer after a fallback provider answers the turn", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r15-fallback-clears-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	process.env.AGY_DIGEST = "off";
@@ -6193,7 +6135,7 @@ test("provider: pendingDetachedSteers discards saved steer after a fallback prov
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r15-fallback-clears" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r15-fallback-clears" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -6246,7 +6188,7 @@ test("provider: pendingDetachedSteers discards saved steer after a fallback prov
 							conversationId: "conv-Q",
 							finished: true,
 							aborted: false,
-							modelOutputSeen: true,
+
 						}),
 						next: async () => null,
 						pushExternal() {},
@@ -6260,7 +6202,6 @@ test("provider: pendingDetachedSteers discards saved steer after a fallback prov
 						conversationId: "conv-NEXT",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -6276,8 +6217,6 @@ test("provider: pendingDetachedSteers discards saved steer after a fallback prov
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6341,13 +6280,13 @@ test("provider: pendingDetachedSteers discards saved steer after a fallback prov
 });
 
 test("provider: consumed tombstone still blocks foreign tool-result-tail resume after rebind A->B", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r16-consumed-tail-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
 		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r16-consumed-tail" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r16-consumed-tail" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -6398,7 +6337,7 @@ test("provider: consumed tombstone still blocks foreign tool-result-tail resume 
 						conversationId: req.conversationId ?? "conv-A",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: req.conversationId === "conv-B" ? false : true,
+
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -6414,8 +6353,6 @@ test("provider: consumed tombstone still blocks foreign tool-result-tail resume 
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6431,7 +6368,7 @@ test("provider: consumed tombstone still blocks foreign tool-result-tail resume 
 		await park1.catch(() => {});
 		activeHandle = null;
 		pushA(null);
-		resolveA({ status: "ERROR", error: "died", conversationId: "conv-A", finished: true, aborted: false });
+		resolveA({ status: "OK", response: "", conversationId: "conv-A", finished: true, aborted: false }); // Review R6: only a cleanly completed owner redelivers on its own.
 
 		const tailMsgs: any[] = [
 			{ role: "user", content: "START_A", timestamp: 1 },
@@ -6456,141 +6393,16 @@ test("provider: consumed tombstone still blocks foreign tool-result-tail resume 
 	}
 });
 
-test("provider: tracked rt (wrapper/native re-exec) parks capture provenance and stay excluded after rebind A->B", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
-	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r16-rt-origin-"));
-	const prevDigest = process.env.AGY_DIGEST;
-	process.env.AGY_DIGEST = "on";
-	try {
-		const storePath = path.join(cwd, "sessions.json");
-		const store = new SessionStore(storePath);
-		const peer = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r16-rt-origin" }, cwd, "stream-json");
-		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
-		await store.flush();
-
-		let activeHandle: any = null;
-		let pushA!: (a: any) => void;
-		let resolveA!: (o: any) => void;
-		const dispatches: Array<{ conversationId: string | null; prompt: string }> = [];
-		const driver: any = {
-			get activeHandle() {
-				return activeHandle;
-			},
-			reentry() {
-				return activeHandle;
-			},
-			kickIdle() {},
-			snapshot() {
-				return { state: "ready", conversationId: activeHandle ? "conv-A" : null, stats: {}, lifecycle: [] };
-			},
-			async run(req: any) {
-				dispatches.push({ conversationId: req.conversationId ?? null, prompt: req.prompt });
-				if (dispatches.length === 1) {
-					const q: any[] = [];
-					let wake: (() => void) | null = null;
-					pushA = (a: any) => {
-						q.push(a);
-						const fn = wake;
-						wake = null;
-						fn?.();
-					};
-					const outcome = new Promise<any>((r) => (resolveA = r));
-					activeHandle = {
-						id: "turn-A",
-						outcome,
-						next: async () => {
-							if (q.length > 0) return q.shift();
-							await new Promise<void>((r) => (wake = r));
-							return q.shift() ?? null;
-						},
-						pushExternal: pushA,
-					};
-					return activeHandle;
-				}
-				return {
-					id: "turn-B",
-					outcome: Promise.resolve({
-						status: "OK",
-						response: "ok B",
-						conversationId: "conv-B",
-						finished: true,
-						aborted: false,
-						modelOutputSeen: true,
-					}),
-					next: async () => null,
-					pushExternal() {},
-				};
-			},
-		};
-		const roundTrips = new ToolRoundTrips(driver, undefined, {
-			escalateAfterMs: 0,
-			getFence: () => store.currentFence(),
-		});
-		const streamSimple = createStreamSimple({
-			entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
-			store,
-			driver,
-			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
-		});
-		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
-
-		const t1P = streamSimple(
-			model,
-			{ messages: [{ role: "user", content: "START_A", timestamp: 1 }] } as any,
-			{ sessionId: "sid-r16-rt-origin", cwd } as any,
-		).result();
-		while (!activeHandle) await new Promise((r) => setTimeout(r, 5));
-		// Track two rt parks: rt-ok resolves normally, rt-fail fails before its result arrives.
-		roundTrips.track("rt-ok", "read");
-		roundTrips.track("rt-fail", "bash");
-		roundTrips.resolve("rt-ok", "WRAPPER_SECRET_OK", false);
-		roundTrips.failAll("turn died");
-		activeHandle = null;
-		pushA(null);
-		resolveA({ status: "OK", response: "done A", conversationId: "conv-A", finished: true, aborted: false });
-		await t1P;
-
-		peer.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0 });
-		await peer.flush();
-		const t2 = await streamSimple(
-			model,
-			{
-				messages: [
-					{ role: "user", content: "START_A", timestamp: 1 },
-					{ role: "assistant", content: [{ type: "toolCall", id: "rt-ok", name: "read", arguments: {} }], timestamp: 2 },
-					{ role: "toolResult", toolCallId: "rt-ok", toolName: "read", content: [{ type: "text", text: "WRAPPER_SECRET_OK" }], isError: false, timestamp: 3 },
-					{ role: "assistant", content: [{ type: "toolCall", id: "rt-fail", name: "bash", arguments: {} }], timestamp: 4 },
-					{ role: "toolResult", toolCallId: "rt-fail", toolName: "bash", content: [{ type: "text", text: "WRAPPER_SECRET_FAIL" }], isError: false, timestamp: 5 },
-					{ role: "user", content: "QUESTION_FOR_B", timestamp: 6 },
-				],
-			} as any,
-			{ sessionId: "sid-r16-rt-origin", cwd } as any,
-		).result();
-		assert.equal(t2.stopReason, "stop");
-		const toB = dispatches.find((d) => d.conversationId === "conv-B");
-		assert.ok(toB);
-		assert.match(toB!.prompt, /QUESTION_FOR_B/);
-		assert.doesNotMatch(toB!.prompt, /WRAPPER_SECRET_OK/, "resolved rt park output from A must not leak into B");
-		assert.doesNotMatch(toB!.prompt, /WRAPPER_SECRET_FAIL/, "failed rt park output from A must not leak into B");
-	} finally {
-		if (prevDigest === undefined) delete process.env.AGY_DIGEST;
-		else process.env.AGY_DIGEST = prevDigest;
-		fs.rmSync(cwd, { recursive: true, force: true });
-	}
-});
 
 test("provider: fresh extension instance omits historical bridge tool results with unknown ownership across reload/restart", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r16-fresh-registry-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	process.env.AGY_DIGEST = "on";
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r16-fresh-registry" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r16-fresh-registry" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0 });
 		await store.flush();
 
@@ -6607,7 +6419,7 @@ test("provider: fresh extension instance omits historical bridge tool results wi
 				return { state: "ready", conversationId: null, stats: {}, lifecycle: [] };
 			},
 			async run(req: any) {
-				dispatches.push({ conversationId: req.conversationId ?? null, prompt: req.prompt });
+				dispatches.push({ conversationId: req.conversationId ?? null, prompt: [req.contextBlock?.text, req.prompt].join("\n") });
 				return {
 					id: "turn-B",
 					outcome: Promise.resolve({
@@ -6616,7 +6428,6 @@ test("provider: fresh extension instance omits historical bridge tool results wi
 						conversationId: "conv-B",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -6633,8 +6444,6 @@ test("provider: fresh extension instance omits historical bridge tool results wi
 			store,
 			driver,
 			roundTrips: freshRoundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6681,12 +6490,12 @@ test("provider: fresh extension instance omits historical bridge tool results wi
 });
 
 test("provider: attached steer preceding resolved toolResult errors retryably on follow-up run rejection and retries cleanly", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r16-attached-reject-"));
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r16-attached-reject" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r16-attached-reject" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-A", lastStepIdx: -1, lastMessageCount: 1 });
 		await store.flush();
 
@@ -6743,7 +6552,6 @@ test("provider: attached steer preceding resolved toolResult errors retryably on
 						conversationId: "conv-A",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -6759,8 +6567,6 @@ test("provider: attached steer preceding resolved toolResult errors retryably on
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6810,7 +6616,7 @@ test("provider: attached steer preceding resolved toolResult errors retryably on
 });
 
 test("provider: unknown-owner bridge toolResult tail blocks synthetic resume after restart while preserving compaction handoff", async () => {
-	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips, WrapperReplay } = await import(
+	const { createStreamSimple, rotateSessionOnCompaction, sessionKey, ToolRoundTrips } = await import(
 		"../src/provider.js"
 	);
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r17-restart-tail-"));
@@ -6819,7 +6625,7 @@ test("provider: unknown-owner bridge toolResult tail blocks synthetic resume aft
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r17-restart-tail" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r17-restart-tail" }, cwd, "acp");
 		// Simulate process restart where the session store now binds conv-B while
 		// the transcript ends in an unowned historical bridge toolResult from A.
 		store.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0 });
@@ -6838,7 +6644,7 @@ test("provider: unknown-owner bridge toolResult tail blocks synthetic resume aft
 				return { state: "ready", conversationId: null, stats: {}, lifecycle: [] };
 			},
 			async run(req: any) {
-				dispatches.push({ conversationId: req.conversationId ?? null, prompt: req.prompt });
+				dispatches.push({ conversationId: req.conversationId ?? null, prompt: [req.contextBlock?.text, req.prompt].join("\n") });
 				return {
 					id: `turn-${dispatches.length}`,
 					outcome: Promise.resolve({
@@ -6847,7 +6653,6 @@ test("provider: unknown-owner bridge toolResult tail blocks synthetic resume aft
 						conversationId: req.conversationId ?? "conv-fresh",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -6864,9 +6669,7 @@ test("provider: unknown-owner bridge toolResult tail blocks synthetic resume aft
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
 			pendingCompactionHandoff: handoff,
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -6944,21 +6747,20 @@ test("provider: unknown-owner bridge toolResult tail blocks synthetic resume aft
 	}
 });
 
-test("provider: restart-unique nat-/wrap- call IDs prevent B's new native/wrapper calls from colliding with historical A results", async () => {
-	const { createStreamSimple, sessionKey, ToolRoundTrips, WrapperReplay } = await import("../src/provider.js");
+test("provider: native events never re-execute or expose historical nat-/wrap- results after restart", async () => {
+	const { createStreamSimple, sessionKey, ToolRoundTrips } = await import("../src/provider.js");
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "sessions-r17-rt-unique-ids-"));
 	const prevDigest = process.env.AGY_DIGEST;
 	process.env.AGY_DIGEST = "on";
 	try {
 		const storePath = path.join(cwd, "sessions.json");
 		const store = new SessionStore(storePath);
-		const key = sessionKey({ sessionId: "sid-r17-rt-unique-ids" }, cwd, "stream-json");
+		const key = sessionKey({ sessionId: "sid-r17-rt-unique-ids" }, cwd, "acp");
 		store.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0 });
 		await store.flush();
 
 		let activeHandle: any = null;
-		let pushB!: (a: any) => void;
-		let resolveB!: (o: any) => void;
+
 		const dispatches: Array<{ conversationId: string | null; prompt: string }> = [];
 		let runCalls = 0;
 		const driver: any = {
@@ -6974,29 +6776,17 @@ test("provider: restart-unique nat-/wrap- call IDs prevent B's new native/wrappe
 			},
 			async run(req: any) {
 				runCalls++;
-				dispatches.push({ conversationId: req.conversationId ?? null, prompt: req.prompt });
+				dispatches.push({ conversationId: req.conversationId ?? null, prompt: [req.contextBlock?.text, req.prompt].join("\n") });
 				if (runCalls === 1) {
 					const q: any[] = [
 						{ type: "tool_done", name: "view_file", args: { path: "foo.ts" } },
 						{ type: "tool_done", name: "custom_mutating_tool", args: {}, output: "b-wrapped" },
 					];
-					let wake: (() => void) | null = null;
-					pushB = (a: any) => {
-						q.push(a);
-						const fn = wake;
-						wake = null;
-						fn?.();
-					};
-					const outcome = new Promise<any>((r) => (resolveB = r));
 					activeHandle = {
 						id: "turn-B-1",
-						outcome,
-						next: async () => {
-							if (q.length > 0) return q.shift();
-							await new Promise<void>((r) => (wake = r));
-							return q.shift() ?? null;
-						},
-						pushExternal: pushB,
+						outcome: Promise.resolve({ status: "OK", response: "done", conversationId: "conv-B", finished: true, aborted: false }),
+						next: async () => q.shift() ?? null,
+						pushExternal() {},
 					};
 					return activeHandle;
 				}
@@ -7008,7 +6798,6 @@ test("provider: restart-unique nat-/wrap- call IDs prevent B's new native/wrappe
 						conversationId: "conv-B",
 						finished: true,
 						aborted: false,
-						modelOutputSeen: true,
 					}),
 					next: async () => null,
 					pushExternal() {},
@@ -7024,8 +6813,6 @@ test("provider: restart-unique nat-/wrap- call IDs prevent B's new native/wrappe
 			store,
 			driver,
 			roundTrips,
-			replay: new WrapperReplay(),
-			engine: "stream-json",
 		});
 		const model: any = { id: "gemini-flash", provider: "antigravity", api: "agy-bridge" };
 
@@ -7070,78 +6857,36 @@ test("provider: restart-unique nat-/wrap- call IDs prevent B's new native/wrappe
 			{ messages: [...baseHistory, { role: "user", content: "ASK_B_1", timestamp: 6 }] } as any,
 			{ sessionId: "sid-r17-rt-unique-ids", cwd } as any,
 		).result();
-		assert.equal(parkNat.stopReason, "toolUse");
-		const natCall = parkNat.content.find((b: any) => b.type === "toolCall") as any;
-		assert.ok(natCall && /^nat-[0-9a-f]{12}-\d+$/.test(natCall.id), `expected restart-unique nat id, got ${natCall?.id}`);
-		assert.notEqual(natCall.id, "nat-1");
-
-		// Continuation resolves B's native call and parks B's wrapper call (not wrap-1).
-		const withB1: any[] = [
-			...baseHistory,
-			{ role: "user", content: "ASK_B_1", timestamp: 6 },
-			parkNat,
-			{
-				role: "toolResult",
-				toolCallId: natCall.id,
-				toolName: "read",
-				content: [{ type: "text", text: "NEW_B_NAT_OK" }],
-				isError: false,
-				timestamp: 7,
-			},
-		];
-		const parkWrap = await streamSimple(
-			model,
-			{ messages: withB1 } as any,
-			{ sessionId: "sid-r17-rt-unique-ids", cwd } as any,
-		).result();
-		assert.equal(parkWrap.stopReason, "toolUse");
-		const wrapCall = parkWrap.content.find((b: any) => b.type === "toolCall") as any;
-		assert.ok(wrapCall && /^wrap-[0-9a-f]{12}-\d+$/.test(wrapCall.id), `expected restart-unique wrap id, got ${wrapCall?.id}`);
-		assert.notEqual(wrapCall.id, "wrap-1");
-
-		// Finish B's turn by resolving B's wrapper call.
-		const withB2: any[] = [
-			...withB1,
-			parkWrap,
-			{
-				role: "toolResult",
-				toolCallId: wrapCall.id,
-				toolName: "antigravity",
-				content: [{ type: "text", text: "NEW_B_WRAP_OK" }],
-				isError: false,
-				timestamp: 8,
-			},
-		];
-		const finishP = streamSimple(
-			model,
-			{ messages: withB2 } as any,
-			{ sessionId: "sid-r17-rt-unique-ids", cwd } as any,
-		).result();
-		activeHandle = null;
-		pushB(null);
-		resolveB({ status: "OK", response: "done B", conversationId: "conv-B", finished: true, aborted: false });
-		const finished = await finishP;
-		assert.equal(finished.stopReason, "stop");
-
-		// Force a full digest replay on B (watermark 0): A's historical nat-1 / wrap-1
-		// must remain excluded while B's own new native/wrapper results stay eligible.
-		store.set(key, { conversationId: "conv-B", lastStepIdx: -1, lastMessageCount: 0 });
-		await store.flush();
-		const replayTurn = await streamSimple(
-			model,
-			{ messages: [...withB2, { role: "user", content: "REPLAY_ON_B", timestamp: 9 }] } as any,
-			{ sessionId: "sid-r17-rt-unique-ids", cwd } as any,
-		).result();
-		assert.equal(replayTurn.stopReason, "stop");
-		assert.equal(dispatches.length, 2);
-		assert.match(dispatches[1]!.prompt, /REPLAY_ON_B/);
-		assert.doesNotMatch(dispatches[1]!.prompt, /OLD_A_NAT_SECRET/, "A's historical nat-1 must stay excluded");
-		assert.doesNotMatch(dispatches[1]!.prompt, /OLD_A_WRAP_SECRET/, "A's historical wrap-1 must stay excluded");
-		assert.match(dispatches[1]!.prompt, /NEW_B_NAT_OK/, "B's own native re-exec result must remain eligible");
-		assert.match(dispatches[1]!.prompt, /NEW_B_WRAP_OK/, "B's own display-wrapper result must remain eligible");
+		assert.equal(parkNat.stopReason, "stop");
+		assert.ok(!parkNat.content.some(b => b.type === "toolCall"));
+		assert.equal(dispatches.length, 1);
+		assert.match(dispatches[0]!.prompt, /ASK_B_1/);
+		assert.doesNotMatch(dispatches[0]!.prompt, /OLD_A_NAT_SECRET|OLD_A_WRAP_SECRET/);
 	} finally {
 		if (prevDigest === undefined) delete process.env.AGY_DIGEST;
 		else process.env.AGY_DIGEST = prevDigest;
 		fs.rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+test("SessionStore: system prompt hash + update count survive a reload (issue #45)", async () => {
+	const p = tmpStorePath();
+	const store = new SessionStore(p);
+	store.set("s1", { conversationId: "conv-1", lastStepIdx: 0, systemPromptHash: "cafe".repeat(16), systemPromptUpdates: 3 });
+	assert.deepEqual(store.get("s1"), { conversationId: "conv-1", lastStepIdx: 0, lastMessageCount: 0, systemPromptHash: "cafe".repeat(16), systemPromptUpdates: 3 });
+	await store.flush();
+	const reloaded = new SessionStore(p);
+	assert.equal(reloaded.get("s1")?.systemPromptHash, "cafe".repeat(16));
+	assert.equal(reloaded.get("s1")?.systemPromptUpdates, 3);
+});
+
+test("SessionStore: malformed system prompt fields drop, the entry stays", () => {
+	const p = tmpStorePath();
+	fs.writeFileSync(p, JSON.stringify({
+		badHash: { conversationId: "c1", lastStepIdx: 0, systemPromptHash: 42, systemPromptUpdates: "many" },
+		good: { conversationId: "c2", lastStepIdx: 0 },
+	}));
+	const store = new SessionStore(p);
+	assert.deepEqual(store.get("badHash"), { conversationId: "c1", lastStepIdx: 0, lastMessageCount: 0 });
+	assert.ok(store.get("good"));
 });

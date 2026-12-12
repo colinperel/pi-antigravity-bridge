@@ -151,6 +151,39 @@ test("startMcpServer addRoute serves independent surfaces and addDirConfig: fals
 	await r.handle.close();
 });
 
+test("summary signal owns split requests and retries, never falls through after the owner leaves", async () => {
+	withTmpAgentDir();
+	const realm = bridgeRealm();
+	const flags: Array<boolean | undefined> = [];
+	const owner = realm.join({
+		sessionId: () => "owner",
+		streamSimple: (model, context, options) => {
+			flags.push(options?.disableContinuation);
+			return makeStream("summary")(model, context, options);
+		},
+		hasActiveTurn: () => false,
+		conversationId: () => undefined,
+	});
+	const other = realm.join({
+		sessionId: () => "other", streamSimple: makeStream("other"),
+		hasActiveTurn: () => false, conversationId: () => undefined,
+	});
+	const { signal } = new AbortController();
+	owner.claimSummary(signal);
+	const request = (sessionId: string, requestSignal: AbortSignal) =>
+		realm.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, {
+			signal: requestSignal, sessionId, cacheRetention: "none",
+		}).result();
+	for (const id of ["random-1", "random-2", "owner"]) {
+		assert.equal((await request(id, signal)).stopReason, "stop");
+	}
+	assert.deepEqual(flags, [true, true, true]);
+	assert.equal((await request("random-1", new AbortController().signal)).stopReason, "error");
+	await owner.leave();
+	assert.equal((await request("random-3", signal)).stopReason, "error");
+	await other.leave();
+});
+
 test("bridgeRealm shares one store, routes streamSimple by sessionId, and tears down only on last leave", async () => {
 	withTmpAgentDir();
 	const realm = bridgeRealm();

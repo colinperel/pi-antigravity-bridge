@@ -266,6 +266,27 @@ describe("acp/driver session reuse", () => {
 		return handle.outcome;
 	}
 
+	test("a retained handle can drain its tail but cannot inject into a later turn", async () => {
+		const run = await tracked("happy");
+		const request = {
+			cwd: path.dirname(run._logPath), model: "gemini-3.8-flash", mode: "accept-edits" as const,
+			skipPermissions: true, conversationId: SESSION_ID, prompt: "continue",
+		};
+		try {
+			const parked = await run.driver.run(request);
+			await parked.outcome;
+			const next = await run.driver.run(request);
+			parked.pushExternal({ type: "bridge_call", callId: "stale", name: "read", args: {} });
+			const late: DriverActivity[] = [];
+			for (let event = await parked.next(); event; event = await parked.next()) late.push(event);
+			assert.ok(textOf(late), "the original response must still drain after settlement");
+			for (let event = await next.next(); event; event = await next.next()) assert.notEqual(event.type, "bridge_call");
+			assert.equal((await next.outcome).status, "OK");
+		} finally {
+			await run.driver.close("shutdown");
+		}
+	});
+
 	test("a session the connection created is prompted again without session/load", async () => {
 		const run = await tracked("happy", { prompt: "hi" });
 		const outcome = await nextTurn(run, SESSION_ID);
@@ -283,18 +304,42 @@ describe("acp/driver session reuse", () => {
 		assert.equal(loads.length, 1);
 	});
 
-	// agy can drop a held session; the reload is the only restore, so a
-	// failed reuse prompt must drop, reload, and re-prompt once (issue #21).
-	test("a failed prompt on a reused session reloads it and retries once", async () => {
+	test("an auth error after a resolved bridge park cannot authorize failover", async () => {
+		let current: AcpDriver;
+		const run = await tracked("prompt-auth", {
+			onHandle: (_, driver) => { current = driver; },
+			onBeforePrompt: () => {
+				current.pushExternal({ type: "bridge_call", callId: "edit-1", name: "edit", args: {} });
+				current.kickIdle();
+			},
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.promptAttempted, true);
+		assert.equal(outcome.promptTerminal, false);
+		assert.equal(sentRequests(run._logPath).filter(r => r.method === "session/prompt").length, 1);
+	});
+
+	test("a quiet failure on a reused session never resubmits the prompt", async () => {
+		const run = await tracked("reuse-retry", { prompt: "hi" });
+		const outcome = await nextTurn(run, SESSION_ID);
+		const methods = sentRequests(run._logPath).map(r => r.method);
+		assert.equal(methods.filter(m => m === "session/prompt").length, 2);
+		assert.ok(!methods.includes("session/load"));
+		assert.equal(outcome.status, "ERROR");
+		assert.equal(outcome.promptAttempted, true);
+		assert.equal(outcome.promptTerminal, false);
+	});
+
+	test("a failed configuration on a reused session reloads before the only prompt", async () => {
 		const logs: string[] = [];
-		const run = await tracked("reuse-retry", { prompt: "hi", log: (msg) => logs.push(msg) });
+		const run = await tracked("reuse-config", { prompt: "hi", log: (msg) => logs.push(msg) });
 		const outcome = await nextTurn(run, SESSION_ID);
 		assert.equal(outcome.status, "OK");
 		assert.ok(logs.includes("session-reuse"));
 		assert.ok(logs.includes("session-reload-retry"));
 		const methods = sentRequests(run._logPath).map((r) => r.method);
 		assert.equal(methods.filter((m) => m === "session/load").length, 1);
-		assert.equal(methods.filter((m) => m === "session/prompt").length, 3);
+		assert.equal(methods.filter((m) => m === "session/prompt").length, 2);
 		assert.match(outcome.response, /HELLO/);
 	});
 
@@ -316,7 +361,8 @@ describe("acp/driver session reuse", () => {
 		assert.equal(outcome.status, "ERROR");
 		const methods = sentRequests(run._logPath).map((r) => r.method);
 		assert.equal(methods.filter((m) => m === "session/load").length, 1);
-		assert.equal(methods.filter((m) => m === "session/prompt").length, 2);
+		assert.equal(methods.filter((m) => m === "session/prompt").length, 1);
+		assert.equal(outcome.promptAttempted, false);
 	});
 
 	test("a held session recycles to a fresh connection when mcpCatalog changes and reuses when stable", async () => {
@@ -837,6 +883,43 @@ describe("acp/driver timers", () => {
 		assert.equal(resource.resource.mimeType, "text/markdown");
 		assert.ok(resource.resource.text.includes("claude says hi"));
 		run.cleanup();
+	});
+
+	test("sync replay sends the live request ahead of the history resource", async () => {
+		const history = "synthetic history\n".repeat(35_000);
+		const uri = "urn:pi-bridge:history:v1";
+		const text = "Reply with exactly ORDER-TEST-7PW6-K2.";
+		const run = await tracked("happy", { prompt: text, contextBlock: { uri, title: "history", text: history } });
+		try {
+			assert.equal((await run.handle.outcome).status, "OK");
+			const request = sentRequests(run._logPath).find((r) => r.method === "session/prompt") as {
+				params: { prompt: Array<Record<string, unknown>> };
+			};
+			assert.deepEqual(request.params.prompt.map((block) => block.type), ["text", "resource"]);
+			assert.deepEqual(request.params.prompt[0], { type: "text", text });
+			assert.deepEqual(request.params.prompt[1], {
+				type: "resource",
+				resource: { uri, mimeType: "text/markdown", text: history },
+			});
+		} finally {
+			run.cleanup();
+		}
+	});
+
+	test("digest context blocks keep the question after the resource", async () => {
+		const run = await tracked("happy", {
+			prompt: "Reply with exactly DIGEST-ORDER-1.",
+			contextBlock: { uri: "urn:pi-bridge:context-digest/3", title: "digest", text: "digest body" },
+		});
+		try {
+			assert.equal((await run.handle.outcome).status, "OK");
+			const request = sentRequests(run._logPath).find((r) => r.method === "session/prompt") as {
+				params: { prompt: Array<Record<string, unknown>> };
+			};
+			assert.deepEqual(request.params.prompt.map((block) => block.type), ["resource", "text"]);
+		} finally {
+			run.cleanup();
+		}
 	});
 
 	test("run-6 shapes: diff from the pending tool_call lands on tool_done", async () => {
@@ -1471,6 +1554,18 @@ describe("history-sync driver surface", () => {
 		const blocks = (sent[0]!.params as { prompt: Array<Record<string, unknown>> }).prompt;
 		const text = blocks.find((b) => b.type === "text") as { text: string };
 		assert.equal(text.text, "FRESH-PROMPT");
+	});
+
+	test("cancelling in the before-prompt hook sends no prompt", async () => {
+		const controller = new AbortController();
+		const run = await tracked("happy", {
+			signal: controller.signal,
+			onBeforePrompt: () => controller.abort(),
+		});
+		const outcome = await run.handle.outcome;
+		assert.equal(outcome.aborted, true);
+		assert.equal(outcome.promptAttempted, false);
+		assert.equal(sentRequests(run._logPath).some(r => r.method === "session/prompt"), false);
 	});
 
 	test("abort provenance: attempted true, terminal false", async () => {

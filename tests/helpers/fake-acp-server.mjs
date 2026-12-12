@@ -13,6 +13,8 @@
 //   load-replay        session/load -> full-text history replay pairs, then
 //                      prompt -> chunks "LIVE-1","LIVE-2" -> end_turn
 //   auth-required      session/new -> -32000
+//   prompt-auth        reject first prompt before work; variants after output/permission
+//   prompt-unknown     same code and auth-looking data, but not an auth rejection
 //   load-fails         session/load -> -32000 (driver must fall back to new)
 //   park               prompt -> chunk "P1", then after 2500ms "P2" + end_turn
 //                      (overall-timer pause tests: park past a tight deadline)
@@ -44,11 +46,11 @@
 //                      the Gate B synthesis)
 //   usage-occ-once     prompt 1 -> usage_update + aggregate; prompt 2 ->
 //                      aggregate only (per-turn occupancy must not leak)
-//   reuse-retry       prompt 1 ok; prompt 2 -> -32000 (dropped session);
-//                      prompt 3+ ok (driver must reload and re-prompt)
+//   reuse-retry       prompt 2 -> opaque -32000 with no preceding updates
+//   reuse-config      second model configuration fails once, before prompt
 //   reuse-retry-late   prompt 2 emits a chunk THEN -32000 (activity gate:
 //                      a turn that already produced output must not retry)
-//   reuse-retry-dead   prompt 2 -> -32000 AND session/load -> -32000 (a
+//   reuse-retry-dead   second config and session/load both fail (a
 //                      failed retry reload settles ERROR)
 
 import fs from "node:fs";
@@ -60,6 +62,7 @@ let pendingPromptId = null;
 let streaming = false;
 let cancellationIgnored = false;
 let promptCount = 0;
+let configRejected = false;
 let newSessionCount = 0;
 const timers = [];
 
@@ -137,6 +140,11 @@ async function handle(msg) {
     const optionId = msg.result?.outcome?.optionId;
     const outcome = msg.result?.outcome?.outcome;
     logReq({ _permissionAnswer: optionId, _permissionOutcome: outcome });
+    if (scenario === "prompt-auth-permission") {
+      error(pendingPromptId, -32000, "Authentication required");
+      pendingPromptId = null;
+      return;
+    }
     if (scenario === "permission-cancel" && outcome === "cancelled") {
       if (pendingPromptId !== null) result(pendingPromptId, { stopReason: "cancelled" });
       pendingPromptId = null;
@@ -246,6 +254,12 @@ async function handle(msg) {
       return;
 
     case "session/set_config_option":
+      if ((scenario === "reuse-config" || scenario === "reuse-retry-dead") &&
+          promptCount === 1 && !configRejected && params.configId === "model") {
+        configRejected = true;
+        error(id, -32000, "unknown session");
+        return;
+      }
       result(id, {
         configOptions: [
           { id: params.configId, currentValue: params.value, options: [], type: "select", name: params.configId, category: params.configId },
@@ -257,6 +271,14 @@ async function handle(msg) {
       pendingPromptId = id;
       // Multi-turn: each new prompt replays the scenario's frames again.
       streaming = false;
+      if (["prompt-auth", "prompt-auth-late", "prompt-unknown"].includes(scenario) && promptCount === 0) {
+        promptCount += 1;
+        if (scenario === "prompt-auth-late") notifyChunk("PARTIAL");
+        error(id, -32000, scenario === "prompt-unknown" ? "unknown session" : "Authentication required",
+          { message: "Authentication required (token has expired)" });
+        pendingPromptId = null;
+        return;
+      }
       if (scenario === "disabled") {
         // ToS-disabled account: session/new succeeds, session/prompt returns
         // the disablement notice as normal content with stopReason end_turn.
@@ -377,7 +399,7 @@ async function handle(msg) {
         streaming = false;
         return;
       }
-      if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-late" || scenario === "permission-cancel") {
+      if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-late" || scenario === "permission-cancel" || scenario === "prompt-auth-permission") {
         send({
           jsonrpc: "2.0",
           id: 100,
@@ -416,9 +438,9 @@ async function handle(msg) {
         pendingPromptId = null;
         return;
       }
-      if ((scenario === "reuse-retry-late" || scenario === "reuse-retry-dead") && promptCount === 1) {
+      if (scenario === "reuse-retry-late" && promptCount === 1) {
         promptCount += 1;
-        if (scenario === "reuse-retry-late") notifyChunk("PARTIAL");
+        notifyChunk("PARTIAL");
         error(id, -32000, "unknown session");
         pendingPromptId = null;
         return;

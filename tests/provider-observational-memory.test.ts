@@ -29,7 +29,7 @@ import {
 	_resetObservationalMemoryWarnedForTesting,
 } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { DriverActivity, DriverTurnRequest } from "../src/driver.js";
+import type { DriverActivity, DriverTurnRequest } from "../src/driver-types.js";
 
 const model: Model<Api> = {
 	id: "gemini-flash",

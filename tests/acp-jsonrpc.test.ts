@@ -49,6 +49,20 @@ describe("acp/jsonrpc", () => {
 		});
 	});
 
+	test("malformed error frames cannot produce a typed authentication rejection", async () => {
+		const error = { code: -32000, message: "Authentication required" };
+		for (const frame of [
+			{ error, result: { stopReason: "end_turn" } },
+			{ error: { ...error, message: [error.message] } },
+		]) {
+			const { session, sent } = makeSession();
+			const p = session.request("session/prompt", {});
+			const { id } = sent[0] as { id: number };
+			session.feed(JSON.stringify({ jsonrpc: "2.0", id, ...frame }) + "\n");
+			await assert.rejects(p, (err: unknown) => err instanceof Error && !(err instanceof JsonRpcResponseError));
+		}
+	});
+
 	test("server requests are answered through the handler with the same id", async () => {
 		const { session, sent } = makeSession({
 			onRequest: async (method) => {

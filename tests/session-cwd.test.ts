@@ -70,7 +70,7 @@ test("resumed session: the approval gate detects project markers and runs shadow
 	// gateMode auto turns the gate on only when a permission extension is
 	// detected; this one is known only from the session project's marker.
 	const session = await startSession(
-		{ engine: "stream-json", approvals: { gateMode: "auto", mode: "allow" } },
+		{ engine: "acp", approvals: { gateMode: "auto", mode: "allow" } },
 		{},
 		{
 			resumedElsewhere: true,
@@ -95,7 +95,7 @@ test("resumed session: the legacy gate sweep cleans the session workspace", { ti
 	// when it is not the process cwd.
 	const deadKey = gateGroupKey(4194000);
 	const session = await startSession(
-		{ engine: "stream-json", approvals: { gateMode: "off" } },
+		{ engine: "acp", approvals: { gateMode: "off" } },
 		{},
 		{
 			resumedElsewhere: true,

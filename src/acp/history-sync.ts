@@ -13,9 +13,7 @@ import { SessionSyncCoordinator, type HistorySyncPlan, type SessionSyncState, ty
 import type { AgySession } from "../sessions.js";
 import type { Message } from "@earendil-works/pi-ai";
 
-/** Thrown by inputFor when the framed turn would exceed the outbound budget;
- *  the provider uses it to report a budget refusal without string matching. */
-export class OutboundFrameBudgetError extends Error {}
+import { checkPromptFrame, HISTORY_URI, type PromptFrame } from "./prompt-frame.js";
 
 export interface AcpHistorySyncOptions extends SyncOptions {}
 
@@ -29,21 +27,9 @@ export interface SyncTurnOutcome {
 	aborted?: boolean;
 }
 
-export interface SyncInput {
-	prompt: string;
-	images?: Array<{ data: string; mimeType: string }>;
-	contextBlock?: { uri: string; text: string };
-}
+export type SyncInput = PromptFrame;
 
 export type SyncFinishResult = { settled: "terminal" } | { settled: "invalidated"; reason: string };
-
-const HISTORY_URI = "urn:pi-bridge:history:v1";
-const FRAME_MARGIN_BYTES = 2048;
-// The engine ACCEPTS outbound frames past ~3.8MiB but silently truncates
-// the resource there (probe-acp-frame 2026-11-24: "truncated at 4002908
-// bytes" on a 4MiB block), so the lossless budget sits safely below the
-// truncation point - well under frame-guard's 32MiB inbound cap.
-const OUTBOUND_FRAME_BUDGET_BYTES = 3 * 1024 * 1024;
 
 export class AcpHistorySync {
 	#coordinator: SessionSyncCoordinator;
@@ -153,12 +139,7 @@ export class AcpHistorySync {
 		if (this.#plan.history.length > 0 && this.#plan.embeddedContext) {
 			input.contextBlock = { uri: HISTORY_URI, text: this.#plan.embeddedContext };
 		}
-		const bytes = Buffer.byteLength(JSON.stringify(input)) + FRAME_MARGIN_BYTES;
-		if (bytes > OUTBOUND_FRAME_BUDGET_BYTES) {
-			throw new OutboundFrameBudgetError(
-				`history-sync input exceeds the outbound frame budget (${bytes} bytes); compact the session to shrink history, or shorten the prompt, then retry`,
-			);
-		}
+		checkPromptFrame(input);
 		return input;
 	}
 
@@ -195,9 +176,8 @@ export class AcpHistorySync {
 			this.#coordinator.invalidate("unsettled-terminal");
 			return { settled: "invalidated", reason: "unsettled-terminal" };
 		}
-		// A terminal-but-failed outcome (refusal, engine error with a result
-		// frame) IS confirmed delivery - only an attempted prompt that never
-		// went terminal stays delivery-unknown; everything else never left.
+		// A result or explicit pre-execution rejection resolves delivery
+		// uncertainty, but neither kind of failure advances the checkpoint.
 		const reason = outcome.promptAttempted && !outcome.promptTerminal ? "delivery-unknown" : "unconfirmed-turn";
 		this.#coordinator.invalidate(reason);
 		return { settled: "invalidated", reason };

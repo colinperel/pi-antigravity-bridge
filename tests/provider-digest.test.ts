@@ -13,7 +13,7 @@ import {
 	buildContextDigest,
 	buildContextDigestResult,
 	compactionFingerprint,
-	digestMaxCharsForEngine,
+
 	findLastCompactionIdx,
 } from "../src/provider.js";
 
@@ -312,20 +312,6 @@ test("compactionFingerprint is stable per content and separates summaries", () =
 	assert.notEqual(compactionFingerprint(a), compactionFingerprint(b));
 });
 
-test("digestMaxCharsForEngine: acp uncapped by the prompt, stream-json byte-budgeted", () => {
-	// 24k per the 120k-char embeddedContext probe (scripts/probe-acp-context.mjs,
-	// 2026-11-24): the transport accepted it and the model recalled needles at
-	// both block extremities exactly.
-	assert.equal(digestMaxCharsForEngine("acp", 90_000), 24_000);
-	assert.equal(digestMaxCharsForEngine("stream-json", 0), 8000);
-	// Budget from bytes: 25000 - 5000 - 4096 = 15904 -> capped at 8000.
-	assert.equal(digestMaxCharsForEngine("stream-json", 5000), 8000);
-	assert.equal(digestMaxCharsForEngine("stream-json", 20_000), 904);
-	// Exhausted or negative budget ships nothing (maxChars 0 means unbounded,
-	// so the sentinel must be null, never 0).
-	assert.equal(digestMaxCharsForEngine("stream-json", 21_000), null);
-	assert.equal(digestMaxCharsForEngine("stream-json", 25_000), null);
-});
 
 test("digest: the window can stop at an explicit end (trailing user run joins the prompt)", () => {
 	const msgs = [user("backlog question"), user("current prompt"), user("note")];

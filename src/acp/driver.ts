@@ -1,8 +1,4 @@
-// AcpDriver: the ACP turn engine. Implements the same TurnDriver surface as
-// the stream-json driver (see src/driver-types.ts) so provider.ts and
-// the G9 round-trip store work unchanged.
-//
-// Engine differences vs stream-json, all verified live (docs/ACP-PROTOCOL-REFERENCE.md):
+// ACP provider and G9 round-trip driver (docs/ACP-PROTOCOL-REFERENCE.md):
 //   - no process recycle on profile drift: one server process, sessions
 //     selected per turn via session/new / session/load
 //   - model and thought_level are separate session/set_config_option calls
@@ -20,7 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { UsageEstimate } from "../config.js";
-import { AcpConnection, type AcpMcpServer, type AcpPermissionRequest } from "./connection.js";
+import { AcpAuthError, AcpConnection, type AcpMcpServer, type AcpPermissionRequest } from "./connection.js";
 import type { AcpPermissionHandler } from "./connection.js";
 import { JsonRpcTimeoutError } from "./jsonrpc.js";
 import { KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.js";
@@ -132,6 +128,8 @@ interface ActiveTurn {
 	 *  future cancel-capable server stranding the turn in the safety-net
 	 *  wait, so the driver tears down instead. */
 	promptStarted: boolean;
+	/** Sticky even after a park drains or an update produces no visible text. */
+	sawPromptActivity: boolean;
 	aborted: boolean;
 	abortedBy: "signal" | "timer" | null;
 	parks: number;
@@ -213,6 +211,7 @@ export class AcpDriver implements TurnDriver {
 	pushExternal(activity: DriverActivity): void {
 		const t = this.#active;
 		if (!t || t.closed) return;
+		t.sawPromptActivity = true;
 		if (activity.type === "bridge_call") {
 			t.parks += 1;
 			this.#clearIdle(t);
@@ -260,7 +259,7 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	/** Turns are serialized; a parked turn stays open and the continuation
-	 *  path uses reentry() (same contract as the stream-json driver). */
+	 *  path uses reentry(). */
 	run(request: DriverTurnRequest): Promise<TurnHandle> {
 		let release!: () => void;
 		const prev = this.#queueTail;
@@ -313,7 +312,7 @@ export class AcpDriver implements TurnDriver {
 		}
 
 		// Execute asynchronously: the handle returns as soon as the prompt is
-		// dispatched, and activities stream through next() (stream-json contract).
+		// dispatched, and activities stream through next().
 		void this.#executeTurn(turn).catch((err: unknown) => {
 			this.#failTurn(turn, `ACP turn failed: ${describe(err)}`);
 		});
@@ -453,7 +452,7 @@ export class AcpDriver implements TurnDriver {
 		// are a parity break); mode failure is best-effort (auto policy makes
 		// the modes converge anyway).
 		try {
-			await this.#sessionStep(conn, turn, reused, () => this.#applyTurnConfig(conn, turn));
+			await this.#configureSession(conn, turn, reused);
 		} catch (err) {
 			this.#failTurn(turn, `ACP model selection failed: ${describe(err)}`);
 			return;
@@ -478,15 +477,10 @@ export class AcpDriver implements TurnDriver {
 				this.#failTurn(turn, `ACP before-prompt hook failed: ${describe(err)}`);
 				return;
 			}
+			if (turn.closed || turn.aborted) return;
+			// Silence after submission is not proof the server did no work.
 			turn.promptStarted = true;
-			const result = await this.#sessionStep(
-				conn,
-				turn,
-				reused,
-				() => conn.prompt(turn.sessionId, request.prompt, request.images, request.contextBlock),
-				// A load does not preserve config; re-apply before re-prompting.
-				() => this.#applyTurnConfig(conn, turn),
-			);
+			const result = await conn.prompt(turn.sessionId, request.prompt, request.images, request.contextBlock);
 			if (turn.closed) return;
 			turn.sawResult = true;
 			// Exact PromptResponse.usage supersedes every partial estimate, but
@@ -520,6 +514,9 @@ export class AcpDriver implements TurnDriver {
 				status: aborted ? "OK" : "ERROR",
 				response: turn.response.text,
 				error: aborted ? undefined : `ACP prompt failed: ${describe(err)}`,
+				// Only the explicit ACP rejection is evidence of non-acceptance.
+				// Any work on this dispatch contradicts it; silence alone never suffices.
+				promptRejected: !aborted && err instanceof AcpAuthError && !turn.sawPromptActivity,
 				finished: true,
 				aborted,
 			});
@@ -541,17 +538,9 @@ export class AcpDriver implements TurnDriver {
 		})();
 	}
 
-	/** Reload-retry for reused sessions: agy may drop a held session, and the
-	 *  reload is the only restore. Only quiet, live turns retry — a turn that
-	 *  already streamed output or parks would double-run side effects, and a
-	 *  closing turn (abort, timer, connection exit) must settle as-is. */
-	async #sessionStep<T>(
-		conn: AcpConnection,
-		turn: ActiveTurn,
-		reused: boolean,
-		step: () => Promise<T>,
-		onReload?: () => Promise<void>,
-	): Promise<T> {
+	/** A dropped held session can be reloaded during setup only. Keep the
+	 * prompt RPC out of this retry path, even on a quiet connection. */
+	async #configureSession(conn: AcpConnection, turn: ActiveTurn, reused: boolean): Promise<void> {
 		const retryable = () =>
 			reused &&
 			!turn.closed &&
@@ -562,7 +551,7 @@ export class AcpDriver implements TurnDriver {
 			turn.toolCalls.size === 0 &&
 			turn.parks === 0;
 		try {
-			return await step();
+			await this.#applyTurnConfig(conn, turn);
 		} catch (err) {
 			if (!retryable()) throw err;
 			this.#log("session-reload-retry", { sessionId: turn.sessionId, message: describe(err) });
@@ -582,27 +571,25 @@ export class AcpDriver implements TurnDriver {
 			}
 			this.#setSessionCatalogReader(conn, turn.sessionId, reloadedCatalogKey, readReloadedServed);
 			if (!retryable()) throw err;
-			this.#armIdle(turn);
-			if (onReload) await onReload();
-			return await step();
+			await this.#applyTurnConfig(conn, turn);
 		}
 	}
 
-	#makeHandle(turn: ActiveTurn): TurnHandle {
+	// Late results need the buffered activities and outcome, not the
+	// request (images, history and provider callbacks) or the full turn.
+	#makeHandle({ id, outcome, request: { noToolParks }, buffer, wake }: ActiveTurn): TurnHandle {
 		return {
-			id: turn.id,
-			outcome: turn.outcome,
-			next: () => this.#nextActivity(turn),
-			pushExternal: (activity) => this.pushExternal(activity),
+			id, outcome, noToolParks,
+			next: async () => {
+				while (!buffer.length && this.#active?.outcome === outcome) {
+					await new Promise<void>((resolve) => wake.push(resolve));
+				}
+				return buffer.shift() ?? null;
+			},
+			pushExternal: (activity) => {
+				if (this.#active?.outcome === outcome) this.pushExternal(activity);
+			},
 		};
-	}
-
-	async #nextActivity(turn: ActiveTurn): Promise<DriverActivity | null> {
-		for (;;) {
-			if (turn.buffer.length > 0) return turn.buffer.shift() ?? null;
-			if (turn.closed) return null;
-			await new Promise<void>((r) => turn.wake.push(r));
-		}
 	}
 
 	#emit(turn: ActiveTurn, activity: DriverActivity): void {
@@ -661,6 +648,7 @@ export class AcpDriver implements TurnDriver {
 		const turn = this.#active;
 		if (!turn || turn.closed) return;
 		if (sessionId !== null && sessionId !== turn.sessionId) return;
+		if (turn.promptStarted) turn.sawPromptActivity = true;
 		if (turn.idleTimer) turn.idleTimer.refresh();
 		const mapped = mapUpdate(update);
 		if (!mapped) return;
@@ -804,10 +792,14 @@ export class AcpDriver implements TurnDriver {
 			// approval gate is active; then (and for non-skip turns) a standing
 			// policy decides (approvals.mode allow widens to auto), everything
 			// else goes to the human handler or denies.
-			permissions: () =>
-				this.#active?.request.skipPermissions && !this.#opts.gateActive?.()
+			permissions: () => {
+				// Even auto-approved and remembered requests precede execution.
+				const turn = this.#active;
+				if (turn) turn.sawPromptActivity = true;
+				return turn?.request.skipPermissions && !this.#opts.gateActive?.()
 					? "auto"
-					: (this.#opts.permissionPolicy?.() ?? "deny"),
+					: (this.#opts.permissionPolicy?.() ?? "deny");
+			},
 			onPermissionRequest: this.#opts.onPermissionRequest
 				? (req) => this.#parkForPermission(req)
 				: undefined,
@@ -909,6 +901,7 @@ export class AcpDriver implements TurnDriver {
 			contextUsed: undefined,
 			sawResult: false,
 			promptStarted: false,
+			sawPromptActivity: false,
 			aborted: false,
 			abortedBy: null,
 			parks: 0,
@@ -1019,7 +1012,7 @@ export class AcpDriver implements TurnDriver {
 		// failTurn, connection-exit and abort paths all carry it (??= keeps any
 		// explicitly set value).
 		outcome.promptAttempted ??= turn.promptStarted;
-		outcome.promptTerminal ??= turn.sawResult;
+		outcome.promptTerminal ??= turn.sawResult || outcome.promptRejected === true;
 		const flushed = turn.response.flush();
 		if (flushed) {
 			turn.textDeltas += 1;
@@ -1039,7 +1032,7 @@ export class AcpDriver implements TurnDriver {
 		}
 		// Gate B stopgap: synthesize usage on clean turns while the server sends
 		// none. Runs BEFORE close so the usage activity drains through the
-		// normal #nextActivity loop (provider maps it onto partial.usage).
+		// normal handle.next() loop (provider maps it onto partial.usage).
 		if (outcome.status === "OK" && !outcome.aborted && outcome.usage === undefined) {
 			const usage = this.#syntheticUsage(turn);
 			if (usage) {

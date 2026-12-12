@@ -17,9 +17,21 @@ export interface QuotaNotice {
 
 // Anchored at the start and length-capped so only a notice-shaped
 // (near-)whole response reclassifies; a long answer that merely discusses
-// quota must never match.
-const NOTICE_PATTERN = /^\s*(?:⚠\s*)?(?:[a-z]+\s+)?quota\s+(?:reached|exhausted|exceeded|limit reached)/i;
-const RESET_PATTERN = /resets?\s+in\s+((?:\d+h)?(?:\d+m)?(?:\d+s))/i;
+// quota must never match. The optional prefix word may be hyphenated
+// ("Third-party quota reached", issue #39) but stays letter-initial, so a
+// leading dash cannot open it.
+//
+// Fork guard: the quota phrase must close its own sentence (end of text or
+// `.`/`!`, optionally after a short "for this model"-style qualifier).
+// Every agy notice states the condition as a standalone sentence, while a
+// text-only answer that opens with the phrase continues it ("Quota exceeded
+// is an example of an error message.") and must stay a reply: pi-ai treats
+// the reclassified error as retryable, so a false positive would loop a
+// real answer through retries and failover.
+const NOTICE_PATTERN =
+	/^\s*(?:⚠\s*)?(?:[a-z][a-z-]*\s+)?quota\s+(?:reached|exhausted|exceeded|limit reached)(?:\s+for\s+(?:this|the|your)\s+[a-z][a-z-]*)?\s*(?:[.!]|$)/i;
+// Any non-empty h/m/s combination ("Resets in 2h.", "Resets in 40h2m16s").
+const RESET_PATTERN = /resets?\s+in\s+(\d+h(?:\d+m)?(?:\d+s)?|\d+m(?:\d+s)?|\d+s)\b/i;
 const NOTICE_MAX_CHARS = 400;
 
 /** Classify a settled driver response as a quota-exhaustion notice.
@@ -33,8 +45,32 @@ export function detectQuotaNotice(response: string): QuotaNotice | undefined {
 	return resetsIn ? { resetsIn } : {};
 }
 
+// Signature shared by every known agy copy (Individual, Third-party). Only
+// this stricter form may reclassify a turn that ran thought/tool activity,
+// where a loose "quota reached" sentence is far likelier to be real prose.
+const STRICT_SIGNATURE = /upgrade your subscription to increase your limits/i;
+
+/** Strict variant of detectQuotaNotice: same shape gate plus the agy notice
+ *  signature. Used for turns with thought/tool activity. */
+export function detectStrictQuotaNotice(response: string): QuotaNotice | undefined {
+	const notice = detectQuotaNotice(response);
+	if (!notice) return undefined;
+	return STRICT_SIGNATURE.test(response) ? notice : undefined;
+}
+
 /** Retryable-classified pi errorMessage for a detected notice. */
 export function quotaErrorMessage(notice: QuotaNotice): string {
 	const reset = notice.resetsIn ? `; resets in ${notice.resetsIn}` : "";
 	return `agy rate limit (ResourceExhausted): Antigravity quota exhausted${reset}`;
+}
+
+/** pi errorMessage for a quota notice that settled after tools ran in the
+ *  same dispatch. Fork decision: pi's retry (or an account failover feeding
+ *  it) re-sends the user request and the work is redone, side effects
+ *  included, so this one is explicit and non-retryable. Its wording must
+ *  match no pi-ai retryable marker and no account-failover quota/limit
+ *  rule, or a failover would rewrap it as retryable. */
+export function quotaAfterToolsErrorMessage(notice: QuotaNotice): string {
+	const reset = notice.resetsIn ? ` (resets in ${notice.resetsIn})` : "";
+	return `Antigravity quota ran out after tools ran in this turn${reset}. Not retried automatically, so their side effects are not repeated: check the workspace, then continue on another model or after the reset.`;
 }

@@ -15,7 +15,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { ToolRoundTrips, createStreamSimple } from "../src/provider.js";
-import { StreamDriver } from "../src/driver.js";
+import { AcpDriver } from "../src/acp/driver.js";
 import { SessionStore } from "../src/sessions.js";
 import type { AgyModelEntry } from "../src/models.js";
 
@@ -50,7 +50,7 @@ const context: TranscriptContext = normalizeContext({
 
 // Use a throwaway session store so this test never clobbers real state.
 const tmpStore = new SessionStore(`/tmp/antigravity-test-${process.pid}-sessions.json`);
-const driver = new StreamDriver();
+const driver = new AcpDriver({ bin: process.env.AGY_BIN || "agy", binArgs: ["acp"], isolateHome: true });
 const roundTrips = new ToolRoundTrips(driver);
 // A settled turn cannot answer its parked calls; the driver never sees the
 // toolResult. Fail them loudly (mirrors extensions/index.ts).
@@ -65,8 +65,10 @@ const streamSimple = createStreamSimple({
 const events: AssistantMessageEvent[] = [];
 const stream = streamSimple(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions);
 
-for await (const ev of stream) {
-	events.push(ev);
+try {
+	for await (const ev of stream) events.push(ev);
+} finally {
+	await driver.close("shutdown");
 }
 
 // --- assertions -------------------------------------------------------------

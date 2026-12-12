@@ -24,6 +24,7 @@ import path from "node:path";
 import type { Api, Model, ThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 
 import { bridgeDir } from "./config.js";
+import { agySpawnDetached, killAgyTree } from "./agy-spawn.js";
 
 const DISCOVERY_TIMEOUT_MS = 8_000;
 
@@ -147,26 +148,31 @@ export async function spawnAgyRaw(
 				killSignal: "SIGKILL",
 				stdio: ["ignore", "pipe", "ignore"],
 				shell: false,
+				detached: agySpawnDetached,
+				// win32: prevent conhost flash in console-less hosts (issue #42, @JsonSong89).
+				windowsHide: true,
 			});
 			proc.stdout?.setEncoding("utf8");
 			let out = "";
 			let done = false;
 			let capped = false;
+			// spawn's own signal handling kills only the leader; the child is
+			// detached (its own group), so an abort must reach agy's subprocesses
+			// the same way the cap and watchdog do.
+			const onAbort = () => killAgyTree(proc);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			const finish = (v: string) => {
 				if (done) return;
 				done = true;
 				clearTimeout(watchdog);
+				signal?.removeEventListener("abort", onAbort);
 				resolve(v);
 			};
 			proc.stdout?.on("data", (d: string) => {
 				if (capped) return;
 				if (out.length + d.length > capBytes) {
 					capped = true;
-					try {
-						proc.kill("SIGKILL");
-					} catch {
-						/* already gone */
-					}
+					killAgyTree(proc);
 					finish("");
 					return;
 				}
@@ -174,15 +180,16 @@ export async function spawnAgyRaw(
 			});
 			proc.on("error", (err) => {
 				clearTimeout(watchdog);
+				// An abort error fires before the group kill could run when the
+				// listener order favours spawn's own handler; kill the group here
+				// too (killAgyTree swallows an already-dead group).
+				if (signal?.aborted) killAgyTree(proc);
+				signal?.removeEventListener("abort", onAbort);
 				reject(err);
 			});
 			proc.on("close", (code) => finish(code === 0 ? out : ""));
 			const watchdog = setTimeout(() => {
-				try {
-					proc.kill("SIGKILL");
-				} catch {
-					/* already gone */
-				}
+				killAgyTree(proc);
 				finish("");
 			}, timeoutMs);
 		});

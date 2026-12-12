@@ -139,6 +139,12 @@ export class JsonRpcSession {
 			this.#pending.delete(id);
 			if (pending.timer) clearTimeout(pending.timer);
 			if (msg.error) {
+				// A typed rejection can authorize failover. A conflicting result
+				// or a coerced message (e.g. a one-item array) cannot.
+				if ("result" in msg || typeof msg.error.message !== "string") {
+					pending.reject(new Error("Malformed ACP error response"));
+					return;
+				}
 				pending.reject(new JsonRpcResponseError(msg.error));
 			} else {
 				pending.resolve(msg.result);

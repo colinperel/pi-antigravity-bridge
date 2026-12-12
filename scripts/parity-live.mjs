@@ -1,17 +1,6 @@
-// Live parity run: the SAME scenario set through BOTH engines (plan §6).
-// Gated: AGY_ACP_LIVE=1 (spends quota: ~13 flash-low turns).
-//
-//   AGY_ACP_LIVE=1 npx tsx scripts/parity-live.mjs
-//
-//     npx tsx scripts/parity-live.mjs
-//
-// Requires the `agy` CLI on PATH for the stream-json engine. Prints a
-// per-scenario matrix and exits non-zero on any mismatch with the parity
-// contract (docs/ACP-ADOPTION-PLAN.md §6).
-
+// Live ACP integration scenarios. Requires AGY_ACP_LIVE=1 (spends quota).
 import { execFileSync } from "node:child_process";
 import { AcpDriver } from "../src/acp/driver.js";
-import { StreamDriver } from "../src/driver.js";
 import { startMcpServer, TOKEN_HEADER } from "../src/mcp-server.js";
 
 if (process.env.AGY_ACP_LIVE !== "1") {
@@ -21,7 +10,7 @@ if (process.env.AGY_ACP_LIVE !== "1") {
 try {
 	execFileSync("agy", ["--version"], { stdio: "ignore" });
 } catch {
-	console.error("refusing to run: `agy` CLI not on PATH (stream-json engine)");
+	console.error("refusing to run: agy CLI not on PATH");
 	process.exit(1);
 }
 
@@ -36,7 +25,7 @@ const BASE = {
 };
 const ECHO_TOKEN = "PARITY-ECHO";
 
-// --- bridge echo server (shared by both engines) ----------------------------
+// Bridge echo server
 const bridgeCalls = [];
 const bridge = await startMcpServer({
 	listTools: () => [
@@ -131,7 +120,7 @@ async function parity(driver, tag) {
 	await sleep(3000);
 
 	// 2. multi-turn continuity: thread conversationId like the provider's
-	// session store does (stream-json: --conversation resume; ACP: session/load).
+	// session store does via ACP session/load.
 	const t2 = await runTurn(driver, {
 		prompt: "What exact phrase did I just ask you to reply with? Reply with only that phrase, nothing else.",
 		conversationId: t1.outcome.conversationId,
@@ -207,17 +196,7 @@ async function parity(driver, tag) {
 	return results;
 }
 
-// --- run both engines --------------------------------------------------------
-const matrix = {};
-{
-	console.log("[parity] engine: stream-json (agy CLI)");
-	const driver = new StreamDriver();
-	try {
-		matrix["stream-json"] = await parity(driver, "stream-json");
-	} finally {
-		await driver.close("shutdown");
-	}
-}
+let results;
 {
 	console.log("[parity] engine: acp (agy acp)");
 	const bin = process.env.AGY_BIN || "agy";
@@ -230,7 +209,7 @@ const matrix = {};
 		log: (msg, data) => console.error(`[acp] ${msg}${data !== undefined ? " " + JSON.stringify(data) : ""}`),
 	});
 	try {
-		matrix["acp"] = await parity(driver, "acp");
+		results = await parity(driver, "acp");
 	} finally {
 		await driver.close("shutdown");
 	}
@@ -239,19 +218,10 @@ const matrix = {};
 await bridge.handle.close();
 
 console.log(`\nbridge tool calls seen: ${bridgeCalls.length}`);
-console.log("\n=== PARITY MATRIX ===");
-const names = Object.keys(matrix["stream-json"]);
 let allPass = true;
-for (const name of names) {
-	const l = matrix["stream-json"][name];
-	const a = matrix["acp"][name];
-	const pass = l?.pass && a?.pass;
-	allPass = allPass && pass;
-	console.log(`${pass ? "x" : " "} ${name.padEnd(18)} stream-json=${l?.pass ? "PASS" : "FAIL"}  acp=${a?.pass ? "PASS" : "FAIL"}`);
-	if (!pass) {
-		if (!l?.pass) console.log(`    stream-json detail: ${l?.detail ?? "(no detail)"}`);
-		if (!a?.pass) console.log(`    acp detail: ${a?.detail ?? "(no detail)"}`);
-	}
+for (const [name, result] of Object.entries(results)) {
+	allPass &&= result.pass;
+	console.log(`${name.padEnd(18)} ${result.pass ? "PASS" : "FAIL"}`);
+	if (!result.pass) console.log(result.detail ?? "(no detail)");
 }
-console.log(allPass ? "\nPARITY OK." : "\nPARITY FAILED.");
 process.exit(allPass ? 0 : 1);

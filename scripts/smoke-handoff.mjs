@@ -79,8 +79,7 @@ const streamSimple = createStreamSimple({
 	],
 	store,
 	driver,
-	acpDriver: driver,
-	engine: "acp",
+
 	roundTrips: new ToolRoundTrips(driver),
 	log: (event, data, level) => logs.push({ event, data, level }),
 });

@@ -160,6 +160,63 @@ test("stream-json staging writes its own bridge ENABLED, foreign bridges filtere
 	removeStagedAgyHome(staged);
 });
 
+test("ACP home drops disabled servers but keeps every non-disabled entry (issue #54)", () => {
+	// Disabled entries cannot run anywhere, but agy adds their names to the
+	// <mcp_servers> prompt section after the first request, so turn 2 of every
+	// conversation misses the prompt cache. Strict disabled === true pins the
+	// file's own convention (setBridgeEntriesDisabled); boolish spellings stay
+	// kept because a wider parse could drop a server agy treats as enabled.
+	const { geminiHome, parentDir } = fixture();
+	fs.writeFileSync(path.join(geminiHome, "config", "mcp_config.json"), JSON.stringify({
+		mcpServers: {
+			"enabled-server": { serverUrl: "https://enabled.test/mcp" },
+			"disabled-server": { serverUrl: "https://off.test/mcp", disabled: true },
+			"disabled-false": { serverUrl: "https://on.test/mcp", disabled: false },
+			"no-flag": { serverUrl: "https://flagless.test/mcp" },
+			"disabled-string": { serverUrl: "https://string.test/mcp", disabled: "true" },
+			"null-entry": null,
+			"pi-bridge-777": { serverUrl: "http://127.0.0.1:7/mcp", disabled: true },
+		},
+	}));
+	const staged = stageAgyHome({
+		geminiHome,
+		parentDir,
+		prefix: "agy-home",
+		ownBridge: { pid: 4242, port: 4321, token: "tok", tokenHeader: "x-bridge-token" },
+	});
+	const config = JSON.parse(fs.readFileSync(path.join(staged, "config", "mcp_config.json"), "utf8")) as {
+		mcpServers: Record<string, { disabled?: unknown }>;
+	};
+	assert.deepEqual(Object.keys(config.mcpServers), ["enabled-server", "disabled-false", "no-flag", "disabled-string", "null-entry", "pi-bridge-4242"]);
+	assert.equal(config.mcpServers["disabled-false"]?.disabled, false);
+	assert.equal(config.mcpServers["pi-bridge-4242"]?.disabled, false);
+	removeStagedAgyHome(staged);
+});
+
+test("a user-disabled server stays out of the staged home after the own bridge entry is (re)written", () => {
+	// Fork pin for the #54 port: writeOwnBridgeEntry is the only writer of a
+	// staged config after staging, so it must never bring a disabled server
+	// back (dropping it from the copy is how it stays off), and the global
+	// file keeps the user's disabled flag untouched.
+	const { geminiHome, parentDir } = fixture();
+	const globalPath = path.join(geminiHome, "config", "mcp_config.json");
+	const globalText = JSON.stringify({
+		mcpServers: {
+			"user-off": { serverUrl: "https://off.test/mcp", disabled: true },
+			"user-on": { serverUrl: "https://on.test/mcp" },
+		},
+	});
+	fs.writeFileSync(globalPath, globalText);
+	const staged = stageAgyHome({ geminiHome, parentDir, prefix: "agy-home" });
+	writeOwnBridgeEntry(staged, { pid: 4242, port: 5000, token: "tok", tokenHeader: "x-bridge-token" });
+	const config = JSON.parse(fs.readFileSync(path.join(staged, "config", "mcp_config.json"), "utf8")) as {
+		mcpServers: Record<string, unknown>;
+	};
+	assert.deepEqual(Object.keys(config.mcpServers).sort(), ["pi-bridge-4242", "user-on"]);
+	assert.equal(fs.readFileSync(globalPath, "utf8"), globalText, "the global file is never rewritten");
+	removeStagedAgyHome(staged);
+});
+
 test("stream-json staging without a bridge handle stages foreign-filtered only", () => {
 	const { geminiHome, parentDir } = fixture();
 	fs.writeFileSync(path.join(geminiHome, "config", "mcp_config.json"), JSON.stringify({

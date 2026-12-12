@@ -12,7 +12,7 @@
 // EARLIER park of a chain sits before the newer park's toolResult); the
 // watermark hold also holds the boundary fingerprint; a steer leads a fresh
 // dispatch when the parked turn is already gone; oversized steers are
-// visibly truncated on stream-json (issue #2 silent drop).
+// delivered intact over ACP.
 //
 // Run: npm test
 
@@ -23,14 +23,13 @@ import path from "node:path";
 import { test } from "vitest";
 import { normalizeContext, type Api, type AssistantMessage, type Message, type Model, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
-	STREAM_JSON_PROMPT_MARGIN,
-	STREAM_JSON_PROMPT_CAP,
 	ToolRoundTrips,
 	boundaryFingerprint,
 	createStreamSimple,
 } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
+import type { DriverActivity, DriverTurnRequest } from "../src/driver-types.js";
+import type { TurnDriver } from "../src/driver-types.js";
 
 const model: Model<Api> = {
 	id: "gemini-flash",
@@ -51,16 +50,15 @@ const ENTRIES = [{ full: "gemini-3.6-flash", id: "gemini-flash" }];
  *  record are keyed by `cwd:<cwd>`, so tests must not share a key. */
 function tmpWorkspace(): { cwd: string; key: string } {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "agy-steer-"));
-	return { cwd, key: `cwd:${cwd}` };
+	return { cwd, key: `cwd:${cwd}@acp` };
 }
 
-function stream(rtx: ToolRoundTrips, driver: StreamDriver, store: SessionStore, cwd: string, engine?: "stream-json" | "acp") {
+function stream(rtx: ToolRoundTrips, driver: TurnDriver, store: SessionStore, cwd: string) {
 	return createStreamSimple({
 		entries: ENTRIES,
 		store,
 		driver,
 		roundTrips: rtx,
-		...(engine ? { engine } : {}),
 	});
 }
 
@@ -138,7 +136,7 @@ async function drain(streamSimple: ReturnType<typeof createStreamSimple>, contex
 const STEER = "And amend the spaces if they are missing";
 
 function rtFor(d: RecordingDriver, escalateAfterMs = 5_000): ToolRoundTrips {
-	return new ToolRoundTrips(d as unknown as StreamDriver, undefined, { escalateAfterMs });
+	return new ToolRoundTrips(d as unknown as TurnDriver, undefined, { escalateAfterMs });
 }
 
 test("steering: a user message landing mid-park is delivered to agy after the parked turn ends", async () => {
@@ -155,7 +153,7 @@ test("steering: a user message landing mid-park is delivered to agy after the pa
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed to origin"), userMessage(STEER)],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, store, cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
 	// The reentered parked turn settles without a run(); the steer is the
 	// only late run, addressed to the conversation that was parked.
 	assert.equal(d.runCalls, 1);
@@ -176,7 +174,7 @@ test("steering: a plain continuation without a user message starts no late run",
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed to origin")],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
 	assert.equal(d.runCalls, 0);
 	assert.equal(errors.length, 0);
 });
@@ -195,7 +193,7 @@ test("steering: image blocks ride the late delivery", async () => {
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed"), userMessage(STEER, [IMG])],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
 	assert.equal(d.runCalls, 1);
 	assert.deepEqual(d.seen.opts?.images, [IMG]);
 	assert.equal(errors.length, 0);
@@ -214,7 +212,7 @@ test("steering: several steered messages join a single late prompt", async () =>
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed"), userMessage("first note"), userMessage(STEER)],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
 	assert.equal(d.runCalls, 1);
 	assert.equal(d.seen.opts?.prompt, `first note\n\n${STEER}`);
 	assert.equal(errors.length, 0);
@@ -234,7 +232,7 @@ test("steering: a stranded escalated result and a steer combine into one late pr
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "USER ANSWER"), userMessage(STEER)],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
 	assert.equal(d.runCalls, 1);
 	const prompt = d.seen.opts?.prompt ?? "";
 	assert.match(prompt, /Late tool delivery/);
@@ -260,7 +258,7 @@ test("steering: a failed late start holds the watermark and boundary so the dige
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed"), steerMsg],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, store, cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
 	// The late run never started: the settle must not claim the steer, and
 	// the held boundary must match the last claimed message or the next turn
 	// misreads the transcript as mutated and resets the delta to full history.
@@ -287,7 +285,7 @@ test("steering: a steer from an earlier park of a chain is delivered on a later 
 			systemPrompt: undefined,
 			messages: [userMessage("remove the fingerprint from the footer")],
 		});
-		const errors = await drain(stream(rt0, d as unknown as StreamDriver, store, cwd), context, cwd);
+		const errors = await drain(stream(rt0, d as unknown as TurnDriver, store, cwd), context, cwd);
 		assert.equal(d.runCalls, 1);
 		assert.equal(errors.length, 0);
 	}
@@ -311,7 +309,7 @@ test("steering: a steer from an earlier park of a chain is delivered on a later 
 			toolResultMessage("c2", "pushed again"),
 		],
 	});
-	const errors = await drain(stream(rt2, d as unknown as StreamDriver, store, cwd), context, cwd);
+	const errors = await drain(stream(rt2, d as unknown as TurnDriver, store, cwd), context, cwd);
 	assert.equal(d.runCalls, 2);
 	assert.equal(d.seen.opts?.prompt, STEER);
 	assert.equal(d.seen.opts?.conversationId, "conv-c");
@@ -333,7 +331,7 @@ test("steering: a steer leads the fresh dispatch when the parked turn is already
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed"), userMessage(STEER)],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, store, cwd), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
 	// No live turn to re-enter: the steer becomes the fresh dispatch's own
 	// prompt against the bound conversation instead of an error stop.
 	assert.equal(d.runCalls, 1);
@@ -343,7 +341,7 @@ test("steering: a steer leads the fresh dispatch when the parked turn is already
 	assert.equal(store.get(key)?.lastMessageCount, 2);
 });
 
-test("steering: an oversized steer is visibly truncated on stream-json", async () => {
+test("steering: ACP delivers oversized steers intact", async () => {
 	const d = new RecordingDriver();
 	d.liveReentry = true;
 	d.outcomeConv = "conv-s";
@@ -351,16 +349,141 @@ test("steering: an oversized steer is visibly truncated on stream-json", async (
 	const rt = rtFor(d);
 	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
 	rt.stampConversation("conv-s");
-	const big = "y".repeat(STREAM_JSON_PROMPT_CAP + 8_192);
+	const big = "y".repeat(33_192);
 
 	const context: TranscriptContext = normalizeContext({
 		systemPrompt: undefined,
 		messages: [toolResultMessage("c1", "pushed"), userMessage(big)],
 	});
-	const errors = await drain(stream(rt, d as unknown as StreamDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd, "stream-json"), context, cwd);
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, new SessionStore(path.join(cwd, "sessions.json")), cwd), context, cwd);
 	assert.equal(d.runCalls, 1);
 	const prompt = d.seen.opts?.prompt ?? "";
-	assert.match(prompt, /^\[truncated\]/);
-	assert.ok(Buffer.byteLength(prompt, "utf8") <= STREAM_JSON_PROMPT_CAP - STREAM_JSON_PROMPT_MARGIN);
+	assert.equal(prompt, big);
+	assert.equal(errors.length, 0);
+});
+
+// Ported from upstream 1.19.0 (2433171): a steer that ships inside the
+// dead-turn dispatch (joined with stranded results, or image-only) must ship
+// exactly once - the post-outcome sweep stays off.
+
+function seedBound(store: SessionStore, key: string, conversation: string): void {
+
+	store.set(key, { conversationId: conversation, lastStepIdx: -1, lastMessageCount: 1 });
+}
+
+test("steering: a steer leading a fresh dispatch with stranded results ships exactly once", async () => {
+	const d = new RecordingDriver();
+	d.outcomeConv = "conv-b";
+	const { cwd, key } = tmpWorkspace();
+	const store = new SessionStore(path.join(cwd, "sessions.json"));
+	seedBound(store, key, "conv-b");
+	const rt = rtFor(d, 30);
+	const escalated = rt.onToolCall("c1", "ask_user_question", {}, new AbortController().signal);
+	assert.deepEqual(await escalated, { escalated: true, callId: "c1", name: "ask_user_question" });
+	rt.stampConversation("conv-b");
+
+	// Dead parked turn + a stranded escalated result + a steer: the dispatch
+	// prompt joins both, and the post-outcome sweep must not repeat the steer.
+	const context: TranscriptContext = normalizeContext({
+		systemPrompt: undefined,
+		messages: [toolResultMessage("c1", "USER ANSWER"), userMessage(STEER)],
+	});
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
+	assert.equal(d.runCalls, 1);
+	const prompt = d.seen.opts?.prompt ?? "";
+	assert.match(prompt, /Late tool delivery/);
+	assert.match(prompt, /USER ANSWER/);
+	assert.equal((prompt.match(new RegExp(STEER, "g")) ?? []).length, 1);
+	assert.equal(d.seen.opts?.conversationId, "conv-b");
+	assert.equal(store.get(key)?.lastMessageCount, 2);
+	assert.equal(errors.length, 0);
+});
+
+test("steering: an image-only steer ships once when the turn is already gone", async () => {
+	const d = new RecordingDriver();
+	d.outcomeConv = "conv-b";
+	const { cwd, key } = tmpWorkspace();
+	const store = new SessionStore(path.join(cwd, "sessions.json"));
+	seedBound(store, key, "conv-b");
+	const rt = rtFor(d);
+	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	const IMG = { data: "aWNvbg==", mimeType: "image/png" };
+
+	// The dispatch carries the image itself (prompt null, images non-empty):
+	// the sweep must stay off or the same pixels ship twice.
+	const context: TranscriptContext = normalizeContext({
+		systemPrompt: undefined,
+		messages: [toolResultMessage("c1", "pushed"), userMessage("", [IMG])],
+	});
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
+	assert.equal(d.runCalls, 1);
+	assert.deepEqual(d.seen.opts?.images, [IMG]);
+	assert.equal(errors.length, 0);
+});
+
+// Review R4 guard: a bridge toolUse turn after a still-pending result is the
+// same agy turn working through its chain, not a later turn that took the
+// result, so the result stays a continuation and both steers still ship.
+test("steering: an agy toolUse chain after a pending result does not retire it as history", async () => {
+	const d = new RecordingDriver();
+	d.outcomeConv = "conv-b";
+	const { cwd, key } = tmpWorkspace();
+	const store = new SessionStore(path.join(cwd, "sessions.json"));
+	seedBound(store, key, "conv-b");
+	const rt = rtFor(d);
+	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	rt.onToolCall("c2", "bash", {}, new AbortController().signal);
+	const EARLY = "first: stop the server";
+	const bridgeToolUse = (callId: string): Message =>
+		({ ...toolUseMessage(callId), provider: model.provider, api: model.api, model: model.id, stopReason: "toolUse" }) as unknown as Message;
+	const context: TranscriptContext = normalizeContext({
+		systemPrompt: undefined,
+		messages: [
+			bridgeToolUse("c1"),
+			toolResultMessage("c1", "done"),
+			userMessage(EARLY),
+			bridgeToolUse("c2"),
+			toolResultMessage("c2", "done again"),
+			userMessage(STEER),
+		],
+	});
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
+	assert.equal(d.runCalls, 1);
+	const prompt = d.seen.opts?.prompt ?? "";
+	assert.equal((prompt.match(new RegExp(EARLY, "g")) ?? []).length, 1);
+	assert.equal((prompt.match(new RegExp(STEER, "g")) ?? []).length, 1);
+	assert.equal(errors.length, 0);
+});
+
+test("steering: steers on both sides of a later park ship once each in the dead-turn dispatch", async () => {
+	const d = new RecordingDriver();
+	d.outcomeConv = "conv-b";
+	const { cwd, key } = tmpWorkspace();
+	const store = new SessionStore(path.join(cwd, "sessions.json"));
+	seedBound(store, key, "conv-b");
+	const rt = rtFor(d);
+	rt.onToolCall("c1", "bash", {}, new AbortController().signal);
+	rt.onToolCall("c2", "bash", {}, new AbortController().signal);
+	const EARLY = "first: stop the server";
+
+	// Fork divergence from upstream's test: the fork's steer-led dispatch
+	// ships every collected steer (not only the trailing run), so the earlier
+	// steer rides the same single dispatch instead of a second sweep run.
+	const context: TranscriptContext = normalizeContext({
+		systemPrompt: undefined,
+		messages: [
+			toolUseMessage("c1"),
+			toolResultMessage("c1", "done"),
+			userMessage(EARLY),
+			toolUseMessage("c2"),
+			toolResultMessage("c2", "done again"),
+			userMessage(STEER),
+		],
+	});
+	const errors = await drain(stream(rt, d as unknown as TurnDriver, store, cwd), context, cwd);
+	assert.equal(d.runCalls, 1);
+	const prompt = d.seen.opts?.prompt ?? "";
+	assert.equal((prompt.match(new RegExp(EARLY, "g")) ?? []).length, 1);
+	assert.equal((prompt.match(new RegExp(STEER, "g")) ?? []).length, 1);
 	assert.equal(errors.length, 0);
 });

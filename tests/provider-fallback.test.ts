@@ -34,7 +34,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { ToolRoundTrips, createStreamSimple, SYSTEM_PROMPT_PREAMBLE } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { StreamDriver, DriverTurnRequest } from "../src/driver.js";
+import type { TurnDriver, DriverTurnRequest } from "../src/driver-types.js";
 import type { DriverActivity, TurnHandle, TurnOutcome } from "../src/driver-types.js";
 
 const SYS = "You are pi. Follow AGENTS.md.";
@@ -97,7 +97,7 @@ interface TurnScript {
 	activities?: DriverActivity[];
 }
 
-function makeFakeDriver(scripts: TurnScript[], requests: DriverTurnRequest[]): StreamDriver {
+function makeFakeDriver(scripts: TurnScript[], requests: DriverTurnRequest[]): TurnDriver {
 	let idx = 0;
 	const driver = {
 		get activeHandle() {
@@ -119,7 +119,7 @@ function makeFakeDriver(scripts: TurnScript[], requests: DriverTurnRequest[]): S
 			} satisfies TurnHandle as unknown as TurnHandle;
 		},
 	};
-	return driver as unknown as StreamDriver;
+	return driver as unknown as TurnDriver;
 }
 
 function okOutcome(conversationId: string, response = "ok"): TurnOutcome {
@@ -129,8 +129,7 @@ function okOutcome(conversationId: string, response = "ok"): TurnOutcome {
 		finished: true,
 		aborted: false,
 		conversationId,
-		modelOutputSeen: true,
-		sawResult: true,
+
 	};
 }
 
@@ -153,10 +152,9 @@ interface Harness {
 	logs: Array<{ event: string; data?: unknown; level?: string }>;
 	store: SessionStore;
 	dir: string;
-	engine: "acp" | "stream-json";
 }
 
-function harness(outcomes: string[], engine: "acp" | "stream-json" = "acp"): Harness {
+function harness(outcomes: string[]): Harness {
 	const requests: DriverTurnRequest[] = [];
 	const logs: Harness["logs"] = [];
 	const driver = makeFakeDriver(
@@ -169,11 +167,11 @@ function harness(outcomes: string[], engine: "acp" | "stream-json" = "acp"): Har
 		entries: [{ id: model.id, full: "gemini-3.8-flash" }],
 		store,
 		driver,
-		...(engine === "acp" ? { acpDriver: driver, engine } : { engine }),
+
 		roundTrips: new ToolRoundTrips(driver),
 		log: (event, data, level) => logs.push({ event, data, level }),
 	});
-	const h: Harness = { requests, logs, store, dir, engine };
+	const h: Harness = { requests, logs, store, dir };
 	// Draining is the caller's job; keep the stream fn reachable via the box.
 	(h as Harness & { stream: unknown }).stream = streamSimple;
 	return h;
@@ -249,29 +247,6 @@ test("bound ACP turn carries a fresh-mode fallback (issue #25)", async () => {
 	});
 });
 
-test("stream-json byte-cap drop holds the watermark (multibyte digest)", async () => {
-	await withEnv({ AGY_DIGEST: "1", AGY_SYSTEM_PROMPT: "off" }, async () => {
-		const h = harness(["conv-a", "conv-a"], "stream-json");
-		try {
-			await runTurn(h, [user("seed", 1)]);
-			// Emoji are 4 bytes/char: the char budget over-reserves, the byte
-			// check then fails the ship (issue #2 fail-closed). The assistant
-			// turn keeps the emoji inside the digest window.
-			await runTurn(h, [
-				user("seed", 1),
-				user("\u{1F600}".repeat(3000), 2),
-				ownTurn("bridge turn", 3),
-				user("x".repeat(14_000), 4),
-			]);
-			await waitFor(async () => {
-				const rec = await readRecord(h);
-				assert.equal(rec.lastMessageCount, 1, `built-but-dropped: ${JSON.stringify(rec)}`);
-			});
-		} finally {
-			fs.rmSync(h.dir, { recursive: true, force: true });
-		}
-	});
-});
 
 test("partial digest render advances but logs the skipped span", async () => {
 	await withEnv({ AGY_DIGEST: "1", AGY_SYSTEM_PROMPT: "off" }, async () => {

@@ -7,11 +7,11 @@ import { CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionCommandContext, RegisteredCommand } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AGY_SUBCOMMANDS, registerAgyCommand, subcommandUsage, type AgyCommandCtx } from "../src/commands.js";
-import { loadConfig, saveConfig, type Engine } from "../src/config.js";
+import { configPath, loadConfig, saveConfig } from "../src/config.js";
 
 type Notify = ReturnType<typeof vi.fn>;
 
-function setup(engine: Engine = "acp") {
+function setup() {
 	let command: Omit<RegisteredCommand, "name" | "sourceInfo"> | undefined;
 	const pi = {
 		registerCommand: (name: string, options: typeof command) => {
@@ -26,9 +26,8 @@ function setup(engine: Engine = "acp") {
 		entries: [],
 		store: { size: 0 },
 		usingFallback: false,
-		engine,
 		getMcpPort: () => null,
-		streamIsolated: true,
+		checkAgySetup: async () => {},
 		bridgeTools: () => [],
 		hiddenBridgeTools,
 		fileLog: { log: () => {} },
@@ -144,18 +143,31 @@ describe("/agy help and dispatch", () => {
 		expect(loadConfig().turnTimeoutMin).toBe(15);
 	});
 
-	it("keeps the agent clear aliases on stream-json and refuses agents on ACP", async () => {
-		const stream = setup("stream-json");
-		await stream.run("agent reviewer");
-		expect(loadConfig().agent).toBe("reviewer");
+	it("clears legacy agent aliases without allowing new provider agents", async () => {
+		const { run } = setup();
+		const persisted = () => JSON.parse(fs.readFileSync(configPath(), "utf8"));
+		saveConfig({ engine: "acp" });
 		for (const alias of ["off", "none", "default"]) {
-			saveConfig({ agent: "reviewer" });
-			await stream.run(`agent ${alias}`);
-			expect(loadConfig().agent).toBeUndefined();
+			fs.writeFileSync(configPath(), JSON.stringify({ engine: "acp", agent: "reviewer" }));
+			await run("timeout 15");
+			expect(persisted().agent).toBe("reviewer");
+			await run(`agent ${alias}`);
+			expect(persisted()).not.toHaveProperty("agent");
 		}
-		const acp = setup("acp");
-		const { texts } = await acp.run("agent reviewer");
-		expect(texts[0]).toContain("no per-turn agent selection");
+		expect((await run("agent reviewer")).texts[0]).toContain("no per-turn agent selection");
+		expect(persisted()).not.toHaveProperty("agent");
+	});
+
+	it("offers only ACP and requires explicit migration of a CLI selection", async () => {
+		const { command, run } = setup();
+		saveConfig({ engine: "stream-json" });
+		expect((await complete(command, "engine ")).labels).toEqual(["acp"]);
+		expect((await run("engine stream-json")).texts[0]).toContain("/agy engine acp");
+		expect(loadConfig().engine).toBe("stream-json");
+		await run("engine acp");
+		expect(loadConfig().engine).toBe("acp");
+		await run("engine stream-json");
+		expect(loadConfig().engine).toBe("acp");
 	});
 
 	it("hides and shows tools by their exact Pi name", async () => {

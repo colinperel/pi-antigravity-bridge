@@ -88,10 +88,7 @@ export function parseAgyUsageJson(text: string): AgyQuotaReport {
 		throw new Error("response was not JSON");
 	}
 	if (!payload) throw new Error("response was not an object");
-	// Print mode answers at the top level; if some future agy shells the
-	// command through its stream instead, the wrapper is the same event-keyed
-	// NDJSON grammar the driver already parses (see fake-agy-bin frames:
-	// {"event":"init",...}), so unwrap {event:"result", result:{...}}.
+	// Print mode answers at the top level; also accept a CLI result envelope.
 	const inner = payload.event !== undefined ? asObject(payload.result) : payload;
 	if (!inner) throw new Error("result envelope carried no result object");
 	const status = (firstString(inner, ["status"]) ?? "").toUpperCase();

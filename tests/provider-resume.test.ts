@@ -32,16 +32,17 @@ import {
 	FRESH_DIGEST_PREAMBLE,
 	HANDOFF_RESUME_PROMPT,
 	RESUME_PROMPT,
-	STREAM_JSON_PROMPT_CAP,
+	SYSTEM_PROMPT_UPDATE_PREAMBLE,
 	buildContextDigestResult,
+	hashSysPrompt,
 	rotateSessionOnCompaction,
 } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
 import type {
-	StreamDriver,
+	TurnDriver,
 	DriverActivity,
 	DriverTurnRequest,
-} from "../src/driver.js";
+} from "../src/driver-types.js";
 
 const model: Model<Api> = {
 	id: "gemini-flash",
@@ -91,7 +92,7 @@ function fakeDriver(
 			seen.opts = opts;
 			return fakeHandle;
 		},
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 }
 
 function toolResultMessage(
@@ -118,16 +119,16 @@ function assistantMessage(text: string, provider = "antigravity"): Message {
 }
 
 function makeStreamSimple(
-	driver: StreamDriver,
+	driver: TurnDriver,
 	rt: ToolRoundTrips,
 	store: SessionStore,
-	engine?: "stream-json" | "acp",
+
 ) {
 	return createStreamSimple({
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
 		driver,
-		...(engine === "acp" ? { acpDriver: driver, engine: "acp" as const } : {}),
+
 		roundTrips: rt,
 	});
 }
@@ -151,7 +152,7 @@ const options = {
  *  then run the retry-shaped context against the same store. Returns the
  *  second pass's driver request and errors. */
 async function bindThenRetry(
-	engine: "stream-json" | "acp" | undefined,
+
 	retryMessages: Message[],
 	configure?: (env: NodeJS.ProcessEnv) => void,
 ): Promise<{ seen: { opts?: DriverTurnRequest }; errors: AssistantMessage[] }> {
@@ -162,7 +163,7 @@ async function bindThenRetry(
 		fakeDriver(seen, "conv-1"),
 		rt,
 		store,
-		engine,
+
 	);
 
 	const bindErrors = await collect(
@@ -210,7 +211,7 @@ async function bindThenRetry(
 }
 
 test("resume: toolResult tail after a retry-dropped attempt re-opens the bound conversation", async () => {
-	const { seen, errors } = await bindThenRetry(undefined, [
+	const { seen, errors } = await bindThenRetry([
 		{ role: "user", content: "do the task", timestamp: Date.now() } as Message,
 		assistantMessage("let me call the tool"),
 		toolResultMessage("call-x", "TOOL OUTPUT"),
@@ -228,7 +229,7 @@ test("resume: toolResult tail after a retry-dropped attempt re-opens the bound c
 });
 
 test("resume: assistant tail also resumes", async () => {
-	const { seen, errors } = await bindThenRetry(undefined, [
+	const { seen, errors } = await bindThenRetry([
 		{ role: "user", content: "do the task", timestamp: Date.now() } as Message,
 		assistantMessage("partial answer before the failure"),
 	]);
@@ -242,7 +243,7 @@ test("resume: assistant tail also resumes", async () => {
 });
 
 test("resume: same fix on the ACP engine", async () => {
-	const { seen, errors } = await bindThenRetry("acp", [
+	const { seen, errors } = await bindThenRetry([
 		{ role: "user", content: "do the task", timestamp: Date.now() } as Message,
 		assistantMessage("let me call the tool"),
 		toolResultMessage("call-x", "TOOL OUTPUT"),
@@ -274,8 +275,8 @@ test("resume: without a bound conversation a toolResult tail seeds a fresh conve
 	assert.ok(seen.opts);
 	assert.equal(seen.opts.conversationId, null);
 	// The unbound conversation holds nothing: own-provider turns ship too.
-	assert.ok(seen.opts.prompt.includes("let me call the tool"));
-	assert.ok(seen.opts.prompt.includes("TOOL OUTPUT"));
+	assert.ok(seen.opts.contextBlock?.text.includes("let me call the tool"));
+	assert.ok(seen.opts.contextBlock?.text.includes("TOOL OUTPUT"));
 	assert.ok(seen.opts.prompt.endsWith(HANDOFF_RESUME_PROMPT));
 });
 
@@ -380,7 +381,6 @@ test("resume: digest is skipped on the resume turn", async () => {
 	// DIGEST_PREAMBLE. (An other-provider turn in the window is the
 	// cross-provider failover case below, which does ship the digest.)
 	const { seen, errors } = await bindThenRetry(
-		undefined,
 		[
 			{
 				role: "user",
@@ -402,7 +402,6 @@ test("resume: digest is skipped on the resume turn", async () => {
 
 test("digest control: the same transcript with a user tail does carry the digest", async () => {
 	const { seen, errors } = await bindThenRetry(
-		undefined,
 		[
 			{
 				role: "user",
@@ -418,25 +417,27 @@ test("digest control: the same transcript with a user tail does carry the digest
 	);
 	assert.equal(errors.length, 0);
 	assert.ok(seen.opts);
-	assert.equal(seen.opts.prompt.includes(DIGEST_PREAMBLE), true);
+	assert.equal(seen.opts.contextBlock?.text.includes(DIGEST_PREAMBLE), true);
 });
 
 /** Driver whose first turn emits one bridge_call (parks the provider) and
  *  never settles an outcome. snapshot() reports the live conversation, the
- *  way a parked stream-json/ACP turn does. */
+ *  way a parked ACP turn does. The bridge_call reaches the
+ *  handle through the real round-trip store (parkingRoundTrips), as agy's
+ *  MCP request does. */
 function parkingDriver(
 	seen: { opts?: DriverTurnRequest },
 	conversationId?: string,
 ) {
-	const activities: DriverActivity[] = [
-		{ type: "bridge_call", callId: "call-1", name: "AskClaude", args: {} },
-	];
+	const activities: DriverActivity[] = [];
 	const fakeHandle = {
 		id: "park-turn",
 		outcome: new Promise<never>(() => {}),
 		next: async (): Promise<DriverActivity | null> =>
 			activities.shift() ?? null,
-		pushExternal: (_a: DriverActivity) => {},
+		pushExternal: (a: DriverActivity) => {
+			activities.push(a);
+		},
 	};
 	return {
 		get activeHandle() {
@@ -449,12 +450,18 @@ function parkingDriver(
 			return fakeHandle;
 		},
 		snapshot: () => ({ state: "busy", conversationId, stats: {} }),
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 }
 
-/** Stream-json session key used by every test here (options.sessionId +
- *  stream-json scope). */
-const STORE_KEY = "sid:resume-test";
+/** The parking driver's round-trip store with agy's one MCP request
+ *  already parked on the live turn. */
+function parkingRoundTrips(parking: TurnDriver): ToolRoundTrips {
+	const rt = new ToolRoundTrips(parking);
+	rt.onToolCall("call-1", "AskClaude", {}, new AbortController().signal).catch(() => {});
+	return rt;
+}
+
+const STORE_KEY = "sid:resume-test@acp";
 
 test("resume: a first turn that parks then dies still leaves a binding for the retry", async () => {
 	const seen1: { opts?: DriverTurnRequest } = {};
@@ -464,7 +471,7 @@ test("resume: a first turn that parks then dies still leaves a binding for the r
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
 		driver: parking,
-		roundTrips: new ToolRoundTrips(parking),
+		roundTrips: parkingRoundTrips(parking),
 	});
 	const pass1Errors = await collect(
 		stream1(
@@ -527,7 +534,7 @@ test("resume: park without a snapshot conversation id leaves no binding, the ret
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
 		driver: parking,
-		roundTrips: new ToolRoundTrips(parking),
+		roundTrips: parkingRoundTrips(parking),
 	});
 	await collect(
 		stream1(
@@ -571,7 +578,7 @@ test("resume: park without a snapshot conversation id leaves no binding, the ret
 	assert.equal(errors.length, 0);
 	assert.ok(seen2.opts);
 	assert.equal(seen2.opts.conversationId, null);
-	assert.ok(seen2.opts.prompt.includes("do the task"));
+	assert.ok(seen2.opts.contextBlock?.text.includes("do the task"));
 	assert.ok(seen2.opts.prompt.endsWith(HANDOFF_RESUME_PROMPT));
 });
 
@@ -605,7 +612,7 @@ test("resume: a park does not overwrite an existing binding", async () => {
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
 		driver: parking,
-		roundTrips: new ToolRoundTrips(parking),
+		roundTrips: parkingRoundTrips(parking),
 	});
 	await collect(
 		streamPark(
@@ -630,7 +637,7 @@ test("resume: an ERROR outcome after the park keeps the park-time binding", asyn
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
 		driver: parking,
-		roundTrips: new ToolRoundTrips(parking),
+		roundTrips: parkingRoundTrips(parking),
 	});
 	await collect(
 		stream1(
@@ -667,7 +674,7 @@ test("resume: an ERROR outcome after the park keeps the park-time binding", asyn
 		reentry: () => null,
 		run: async () => errorHandle,
 		snapshot: () => ({ state: "busy", conversationId: "conv-park", stats: {} }),
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 	const seen2: { opts?: DriverTurnRequest } = {};
 	const stream2 = createStreamSimple({
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
@@ -731,7 +738,7 @@ test("resume: an ERROR outcome after the park keeps the park-time binding", asyn
 	);
 });
 
-test("resume: a deadline kill of a turn that parked keeps the binding and the retryable timeout error", async () => {
+test("resume: a deadline after parking keeps the binding but requires new input", async () => {
 	const seen1: { opts?: DriverTurnRequest } = {};
 	const store = new SessionStore(tmpStorePath());
 	const parking = parkingDriver(seen1, "conv-park");
@@ -739,7 +746,7 @@ test("resume: a deadline kill of a turn that parked keeps the binding and the re
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
 		driver: parking,
-		roundTrips: new ToolRoundTrips(parking),
+		roundTrips: parkingRoundTrips(parking),
 	});
 	await collect(
 		stream1(
@@ -754,11 +761,8 @@ test("resume: a deadline kill of a turn that parked keeps the binding and the re
 		),
 	);
 	assert.equal(store.get(STORE_KEY)?.conversationId, "conv-park");
-
-	// The parked turn then hits the overall cap. modelOutputSeen proves the
-	// turn worked, so this must NOT take the poisoned-resume branch (which
-	// would delete the binding and replace the retryable timeout message with
-	// "conversation is dead").
+	// The turn worked before the deadline. Preserve its binding, but a
+	// missing result cannot establish which effects committed.
 	const deadlineHandle = {
 		id: "deadline-turn",
 		outcome: Promise.resolve({
@@ -767,9 +771,7 @@ test("resume: a deadline kill of a turn that parked keeps the binding and the re
 			finished: true,
 			aborted: false,
 			conversationId: "conv-park",
-			deadline: "timeout" as const,
-			sawResult: false,
-			modelOutputSeen: true,
+			promptAttempted: true, promptTerminal: false,
 		}),
 		next: async (): Promise<DriverActivity | null> => null,
 		pushExternal: (_a: DriverActivity) => {},
@@ -782,7 +784,7 @@ test("resume: a deadline kill of a turn that parked keeps the binding and the re
 		reentry: () => null,
 		run: async () => deadlineHandle,
 		snapshot: () => ({ state: "busy", conversationId: "conv-park", stats: {} }),
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 	const seen2: { opts?: DriverTurnRequest } = {};
 	const stream2 = createStreamSimple({
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
@@ -803,10 +805,10 @@ test("resume: a deadline kill of a turn that parked keeps the binding and the re
 		),
 	);
 	assert.equal(retryErrors.length, 1);
-	assert.match(retryErrors[0].errorMessage ?? "", /turn timeout/);
+	assert.match(retryErrors[0].errorMessage ?? "", /could not confirm/);
 	assert.equal(store.get(STORE_KEY)?.conversationId, "conv-park");
 
-	// The next retry resumes into conv-park instead of hard-erroring.
+	// Pi can drop the error and ask again with the same tool-result tail.
 	const seen3: { opts?: DriverTurnRequest } = {};
 	const stream3 = createStreamSimple({
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
@@ -814,24 +816,20 @@ test("resume: a deadline kill of a turn that parked keeps the binding and the re
 		driver: fakeDriver(seen3, "conv-park"),
 		roundTrips: new ToolRoundTrips(fakeDriver(seen3)),
 	});
-	const errors = await collect(
-		stream3(
-			model,
-			normalizeContext({ systemPrompt: undefined, messages: retryMessages }),
-			options,
-		),
-	);
-	assert.equal(errors.length, 0);
-	assert.ok(seen3.opts);
-	assert.equal(seen3.opts.conversationId, "conv-park");
-	assert.match(
-		seen3.opts.prompt,
-		/previous attempt of this turn failed and was discarded/,
-	);
+	const errors = await collect(stream3(model, normalizeContext({ messages: retryMessages }), options));
+	assert.equal(errors.length, 1);
+	assert.equal(errors[0].errorMessage, retryErrors[0].errorMessage);
+	assert.equal(seen3.opts?.prompt, undefined);
+
+	const messages: Message[] = [...retryMessages, { role: "user", content: "inspect only", timestamp: Date.now() }];
+	assert.deepEqual(await collect(stream3(model, normalizeContext({ messages }), options)), []);
+	assert.equal(seen3.opts?.conversationId, "conv-park");
+	assert.match(seen3.opts?.prompt ?? "", /inspect only/);
+	assert.doesNotMatch(seen3.opts?.prompt ?? "", /previous attempt of this turn failed and was discarded/);
 });
 
 test("resume: an image-only user tail does not resume (images ride normally)", async () => {
-	const { seen, errors } = await bindThenRetry(undefined, [
+	const { seen, errors } = await bindThenRetry([
 		{
 			role: "user",
 			content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
@@ -940,22 +938,22 @@ function recordingDriver(requests: DriverTurnRequest[], conversationId: string) 
 			current = handle();
 			return current;
 		},
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 }
 
-for (const engine of ["stream-json", "acp"] as const) {
+{
 	/** The digest the request carried, wherever the engine puts it. */
 	const digestOf = (req: DriverTurnRequest): string =>
-		engine === "acp" ? (req.contextBlock?.text ?? "") : req.prompt;
+		req.contextBlock?.text ?? "";
 
-	test(`[${engine}] cross-provider handoff: unbound toolResult tail seeds a fresh conversation with the history and a takeover prompt`, async () => {
+	test(`[acp] cross-provider handoff: unbound toolResult tail seeds a fresh conversation with the history and a takeover prompt`, async () => {
 		// Digest off: the fresh conversation's only carrier of the task is the
 		// digest, so it must ship regardless.
 		await withEnv({ AGY_DIGEST: "0", AGY_SYSTEM_PROMPT: "off" }, async () => {
 			const requests: DriverTurnRequest[] = [];
 			const driver = recordingDriver(requests, "conv-h");
 			const store = new SessionStore(tmpStorePath());
-			const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), store, engine);
+			const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), store);
 			const t = Date.now();
 			const errors = await collect(
 				streamSimple(
@@ -968,7 +966,7 @@ for (const engine of ["stream-json", "acp"] as const) {
 							bashToolResult("call-g1", "3 failures in parser.test.ts", t + 2),
 						],
 					}),
-					{ ...options, sessionId: `handoff-tool-${engine}` } as unknown as SimpleStreamOptions,
+					{ ...options, sessionId: `handoff-tool-acp` } as unknown as SimpleStreamOptions,
 				),
 			);
 			assert.deepEqual(errors, []);
@@ -982,17 +980,16 @@ for (const engine of ["stream-json", "acp"] as const) {
 			assert.match(digest, /\[assistant turn from google-ai-ultra\]\nrunning the suite\n\[tool call: bash\(/);
 			// includeLast: the trailing toolResult ships in the digest.
 			assert.match(digest, /\[tool result: bash\]\n3 failures in parser\.test\.ts/);
-			if (engine === "acp") assert.equal(req.prompt, HANDOFF_RESUME_PROMPT);
-			else assert.ok(req.prompt.endsWith(HANDOFF_RESUME_PROMPT));
-			assert.equal(store.get(`sid:handoff-tool-${engine}${engine === "acp" ? "@acp" : ""}`)?.conversationId, "conv-h");
+			assert.equal(req.prompt, HANDOFF_RESUME_PROMPT);
+			assert.equal(store.get(`sid:handoff-tool-acp@acp`)?.conversationId, "conv-h");
 		});
 	});
 
-	test(`[${engine}] cross-provider handoff: unbound assistant tail also seeds a fresh conversation`, async () => {
+	test(`[acp] cross-provider handoff: unbound assistant tail also seeds a fresh conversation`, async () => {
 		await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
 			const requests: DriverTurnRequest[] = [];
 			const driver = recordingDriver(requests, "conv-h");
-			const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()), engine);
+			const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()));
 			const t = Date.now();
 			const errors = await collect(
 				streamSimple(
@@ -1004,7 +1001,7 @@ for (const engine of ["stream-json", "acp"] as const) {
 							foreignText("partial summary before the 429", t + 1),
 						],
 					}),
-					{ ...options, sessionId: `handoff-asst-${engine}` } as unknown as SimpleStreamOptions,
+					{ ...options, sessionId: `handoff-asst-acp` } as unknown as SimpleStreamOptions,
 				),
 			);
 			assert.deepEqual(errors, []);
@@ -1018,12 +1015,12 @@ for (const engine of ["stream-json", "acp"] as const) {
 		});
 	});
 
-	test(`[${engine}] cross-provider handoff: the next user turn resumes the bound conversation without re-shipping the digest`, async () => {
+	test(`[acp] cross-provider handoff: the next user turn resumes the bound conversation without re-shipping the digest`, async () => {
 		await withEnv({ AGY_DIGEST: "1", AGY_SYSTEM_PROMPT: "off" }, async () => {
 			const requests: DriverTurnRequest[] = [];
 			const driver = recordingDriver(requests, "conv-h");
-			const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()), engine);
-			const opts = { ...options, sessionId: `handoff-next-${engine}` } as unknown as SimpleStreamOptions;
+			const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()));
+			const opts = { ...options, sessionId: `handoff-next-acp` } as unknown as SimpleStreamOptions;
 			const t = Date.now();
 			const handoff: Message[] = [
 				{ role: "user", content: "fix the failing parser tests", timestamp: t } as Message,
@@ -1069,13 +1066,13 @@ function ownText(text: string, ts: number): Message {
  *  (every OK outcome binds conv-1). Fixed timestamps keep the stored digest
  *  boundary trusted across passes, so the window starts at the watermark. */
 async function runPasses(
-	engine: "stream-json" | "acp",
+
 	sessionId: string,
 	passes: Message[][],
 ): Promise<{ requests: DriverTurnRequest[]; errors: AssistantMessage[][] }> {
 	const requests: DriverTurnRequest[] = [];
 	const driver = recordingDriver(requests, "conv-1");
-	const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()), engine);
+	const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()));
 	const opts = { ...options, sessionId } as unknown as SimpleStreamOptions;
 	const errors: AssistantMessage[][] = [];
 	for (const messages of passes) {
@@ -1084,9 +1081,9 @@ async function runPasses(
 	return { requests, errors };
 }
 
-for (const engine of ["stream-json", "acp"] as const) {
+{
 	const digestOf = (req: DriverTurnRequest): string =>
-		engine === "acp" ? (req.contextBlock?.text ?? "") : req.prompt;
+		req.contextBlock?.text ?? "";
 	const T = 1_700_000_000_000;
 	const bind: Message[] = [{ role: "user", content: "set up the parser", timestamp: T } as Message];
 	// Bound session: agy served the first turn, then another provider served
@@ -1100,9 +1097,9 @@ for (const engine of ["stream-json", "acp"] as const) {
 		bashToolResult("call-g1", "3 failures in parser.test.ts", T + 4),
 	];
 
-	test(`[${engine}] bound failover: a foreign window since the watermark ships the bound digest with a takeover prompt`, async () => {
+	test(`[acp] bound failover: a foreign window since the watermark ships the bound digest with a takeover prompt`, async () => {
 		await withEnv({ AGY_DIGEST: "0", AGY_SYSTEM_PROMPT: "off" }, async () => {
-			const { requests, errors } = await runPasses(engine, `bound-foreign-${engine}`, [bind, foreignTail]);
+			const { requests, errors } = await runPasses(`bound-foreign-acp`, [bind, foreignTail]);
 			assert.deepEqual(errors, [[], []]);
 			assert.equal(requests.length, 2);
 			const req = requests[1];
@@ -1115,32 +1112,27 @@ for (const engine of ["stream-json", "acp"] as const) {
 			assert.match(digest, /\[tool result: bash\]\n3 failures in parser\.test\.ts/);
 			// agy's own turn is already in its conversation: not re-sent.
 			assert.equal(digest.includes("parser scaffolded"), false);
-			if (engine === "acp") {
-				assert.equal(req.prompt, BOUND_HANDOFF_RESUME_PROMPT);
-				// session/load failure lands in an empty conversation: the
-				// as-if-fresh variant carries the whole history, own turns
-				// included, with the fresh takeover prompt.
-				assert.ok(req.fallback?.prompt.endsWith(HANDOFF_RESUME_PROMPT));
-				const fb = req.fallback?.contextBlock?.text ?? "";
-				assert.ok(fb.startsWith(FRESH_DIGEST_PREAMBLE));
-				assert.match(fb, /parser scaffolded/);
-				assert.match(fb, /3 failures in parser\.test\.ts/);
-			} else {
-				assert.ok(req.prompt.endsWith(BOUND_HANDOFF_RESUME_PROMPT));
-				assert.equal(req.fallback, undefined);
-			}
+			assert.equal(req.prompt, BOUND_HANDOFF_RESUME_PROMPT);
+			// session/load failure lands in an empty conversation: the
+			// as-if-fresh variant carries the whole history, own turns
+			// included, with the fresh takeover prompt.
+			assert.ok(req.fallback?.prompt.endsWith(HANDOFF_RESUME_PROMPT));
+			const fb = req.fallback?.contextBlock?.text ?? "";
+			assert.ok(fb.startsWith(FRESH_DIGEST_PREAMBLE));
+			assert.match(fb, /parser scaffolded/);
+			assert.match(fb, /3 failures in parser\.test\.ts/);
 			assert.equal(req.prompt.includes(RESUME_PROMPT), false);
 		});
 	});
 
-	test(`[${engine}] bound failover: the next user turn does not re-ship the foreign window`, async () => {
+	test(`[acp] bound failover: the next user turn does not re-ship the foreign window`, async () => {
 		await withEnv({ AGY_DIGEST: "1", AGY_SYSTEM_PROMPT: "off" }, async () => {
 			const next: Message[] = [
 				...foreignTail,
 				ownText("fixed the three failures", T + 5),
 				{ role: "user", content: "now update the changelog", timestamp: T + 6 } as Message,
 			];
-			const { requests, errors } = await runPasses(engine, `bound-foreign-next-${engine}`, [bind, foreignTail, next]);
+			const { requests, errors } = await runPasses(`bound-foreign-next-acp`, [bind, foreignTail, next]);
 			assert.deepEqual(errors, [[], [], []]);
 			assert.equal(requests.length, 3);
 			assert.equal(requests[2].conversationId, "conv-1");
@@ -1149,7 +1141,7 @@ for (const engine of ["stream-json", "acp"] as const) {
 		});
 	});
 
-	test(`[${engine}] bound resume: an agy-only window keeps the plain resume prompt and no digest`, async () => {
+	test(`[acp] bound resume: an agy-only window keeps the plain resume prompt and no digest`, async () => {
 		// Digest ON and a trusted watermark: the window holds agy's own turns,
 		// a user message agy answered, and the result of agy's own tool call
 		// (a bound digest of it would be non-empty).
@@ -1164,7 +1156,7 @@ for (const engine of ["stream-json", "acp"] as const) {
 				// the park-continuation path, not the retry resume.
 				ownText("two of three fixed", T + 5),
 			];
-			const { requests, errors } = await runPasses(engine, `bound-own-${engine}`, [bind, agyOnly]);
+			const { requests, errors } = await runPasses(`bound-own-acp`, [bind, agyOnly]);
 			assert.deepEqual(errors, [[], []]);
 			assert.equal(requests.length, 2);
 			assert.equal(requests[1].conversationId, "conv-1");
@@ -1191,7 +1183,7 @@ test("cross-provider handoff: an ephemeral helper call with an unbound toolResul
 					bashToolResult("call-g1", "3 failures in parser.test.ts", t + 2),
 				],
 			}),
-			{ ...options, sessionId: "handoff-ephemeral", cacheRetention: "none" } as unknown as SimpleStreamOptions,
+			{ ...options, sessionId: "handoff-ephemeral", disableContinuation: true } as unknown as SimpleStreamOptions,
 		),
 	);
 	assert.equal(requests.length, 0);
@@ -1289,16 +1281,15 @@ class TakeoverDriver {
 	}
 }
 
-function takeoverStream(engine: "stream-json" | "acp", handoff?: Set<string>) {
+function takeoverStream(handoff?: Set<string>) {
 	const deliveries: unknown[] = [];
 	const d = new TakeoverDriver();
-	d.rt = new ToolRoundTrips(d as unknown as StreamDriver);
+	d.rt = new ToolRoundTrips(d as unknown as TurnDriver);
 	const store = new SessionStore(tmpStorePath());
 	const streamSimple = createStreamSimple({
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store,
-		driver: d as unknown as StreamDriver,
-		...(engine === "acp" ? { acpDriver: d as unknown as StreamDriver, engine: "acp" as const } : { engine }),
+		driver: d as unknown as TurnDriver,
 		roundTrips: d.rt,
 		onHistoryDelivered: (delivery) => deliveries.push(delivery),
 		...(handoff ? { pendingCompactionHandoff: handoff } : {}),
@@ -1321,7 +1312,7 @@ const parkedCall: Message[] = [
 	bashToolResult("c-park", "all tests pass", RT + 51),
 ];
 
-for (const engine of ["stream-json", "acp"] as const) {
+{
 	const bind: Message[] = [{ role: "user", content: "set up the parser", timestamp: RT } as Message];
 	const foreignTail: Message[] = [
 		...bind,
@@ -1331,9 +1322,9 @@ for (const engine of ["stream-json", "acp"] as const) {
 		bashToolResult("call-g1", "3 failures in parser.test.ts", RT + 4),
 	];
 
-	test(`[${engine}] a trimmed takeover reports once on delivery, not on continuation`, async () => {
+	test(`[acp] a trimmed takeover reports once on delivery, not on continuation`, async () => {
 		await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
-			const { d, streamSimple, deliveries } = takeoverStream(engine);
+			const { d, streamSimple, deliveries } = takeoverStream();
 			const opts = { ...options, sessionId: "trimmed-takeover" } as unknown as SimpleStreamOptions;
 			const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });
 			const messages = [...foreignTail.slice(0, -1), bashToolResult("call-g1", "x".repeat(5000), RT + 4)];
@@ -1345,10 +1336,10 @@ for (const engine of ["stream-json", "acp"] as const) {
 		});
 	});
 
-	test(`[${engine}] takeover steering: a bound foreign takeover that parks does not re-send the delivered user messages`, async () => {
+	test(`[acp] takeover steering: a bound foreign takeover that parks does not re-send the delivered user messages`, async () => {
 		await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
-			const { d, streamSimple, deliveries } = takeoverStream(engine);
-			const opts = { ...options, sessionId: `steer-foreign-${engine}` } as unknown as SimpleStreamOptions;
+			const { d, streamSimple, deliveries } = takeoverStream();
+			const opts = { ...options, sessionId: `steer-foreign-acp` } as unknown as SimpleStreamOptions;
 			const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });
 			assert.deepEqual(await collect(streamSimple(model, ctx(bind), opts)), []);
 			d.parkNext = true;
@@ -1362,15 +1353,15 @@ for (const engine of ["stream-json", "acp"] as const) {
 		});
 	});
 
-	test(`[${engine}] takeover steering: a compaction takeover that parks does not re-send the summarized user messages`, async () => {
+	test(`[acp] takeover steering: a compaction takeover that parks does not re-send the summarized user messages`, async () => {
 		await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
 			const handoff = new Set<string>();
-			const { d, store, streamSimple } = takeoverStream(engine, handoff);
-			const sessionId = `steer-compact-${engine}`;
+			const { d, store, streamSimple } = takeoverStream(handoff);
+			const sessionId = `steer-compact-acp`;
 			const opts = { ...options, sessionId } as unknown as SimpleStreamOptions;
 			const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });
 			assert.deepEqual(await collect(streamSimple(model, ctx(bind), opts)), []);
-			rotateSessionOnCompaction(store, `sid:${sessionId}${engine === "acp" ? "@acp" : ""}`, handoff);
+			rotateSessionOnCompaction(store, `sid:${sessionId}@acp`, handoff);
 			const compacted: Message[] = [
 				{
 					role: "user",
@@ -1391,61 +1382,12 @@ for (const engine of ["stream-json", "acp"] as const) {
 	});
 }
 
-test("[stream-json] handoff bytes: a fresh handoff digest over the byte budget is truncated, not dropped", async () => {
-	await withEnv({ AGY_DIGEST: "0", AGY_SYSTEM_PROMPT: "off" }, async () => {
-		const requests: DriverTurnRequest[] = [];
-		const driver = recordingDriver(requests, "conv-h");
-		const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()), "stream-json");
-		const errors = await collect(
-			streamSimple(
-				model,
-				normalizeContext({
-					systemPrompt: undefined,
-					messages: [
-						{ role: "user", content: "translate the glossary into Japanese", timestamp: RT } as Message,
-						foreignText("漢".repeat(7_500), RT + 1),
-					],
-				}),
-				{ ...options, sessionId: "bytes-fresh" } as unknown as SimpleStreamOptions,
-			),
-		);
-		assert.deepEqual(errors, []);
-		const prompt = requests[0].prompt;
-		assert.ok(prompt.includes(FRESH_DIGEST_PREAMBLE), "the handoff digest shipped");
-		assert.ok(prompt.includes("translate the glossary into Japanese"), "the request survives the cut");
-		assert.ok(prompt.includes("漢".repeat(100)), "the newest history is kept as a tail slice");
-		assert.ok(prompt.endsWith(HANDOFF_RESUME_PROMPT));
-		assert.ok(Buffer.byteLength(prompt, "utf8") <= STREAM_JSON_PROMPT_CAP);
-	});
-});
-
-test("[stream-json] handoff bytes: a bound foreign window over the byte budget is truncated, not dropped", async () => {
-	await withEnv({ AGY_DIGEST: "0", AGY_SYSTEM_PROMPT: "off" }, async () => {
-		const bind: Message[] = [{ role: "user", content: "set up the glossary", timestamp: RT } as Message];
-		const { requests, errors } = await runPasses("stream-json", "bytes-bound", [
-			bind,
-			[
-				...bind,
-				ownText("glossary scaffolded", RT + 1),
-				{ role: "user", content: "translate the glossary into Japanese", timestamp: RT + 2 } as Message,
-				foreignText("漢".repeat(7_500), RT + 3),
-			],
-		]);
-		assert.deepEqual(errors, [[], []]);
-		const prompt = requests[1].prompt;
-		assert.equal(requests[1].conversationId, "conv-1");
-		assert.ok(prompt.includes(DIGEST_PREAMBLE), "the foreign window shipped");
-		assert.ok(prompt.includes("translate the glossary into Japanese"));
-		assert.ok(prompt.endsWith(BOUND_HANDOFF_RESUME_PROMPT));
-		assert.ok(Buffer.byteLength(prompt, "utf8") <= STREAM_JSON_PROMPT_CAP);
-	});
-});
 
 test("[acp] handoff digest: the latest user request survives a char-budget cut", async () => {
 	await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
 		const requests: DriverTurnRequest[] = [];
 		const driver = recordingDriver(requests, "conv-h");
-		const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()), "acp");
+		const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()));
 		const errors = await collect(
 			streamSimple(
 				model,
@@ -1473,7 +1415,7 @@ test("[acp] handoff digest: the latest user request survives a char-budget cut",
 for (const digest of ["1", "0"]) {
 	test(`[acp] load-failure fallback: a bound foreign resume adopts the replacement conversation (AGY_DIGEST=${digest})`, async () => {
 		await withEnv({ AGY_DIGEST: digest, AGY_SYSTEM_PROMPT: "off" }, async () => {
-			const { d, store, streamSimple } = takeoverStream("acp");
+			const { d, store, streamSimple } = takeoverStream();
 			const sessionId = `fallback-adopt-${digest}`;
 			const opts = { ...options, sessionId } as unknown as SimpleStreamOptions;
 			const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });
@@ -1507,6 +1449,46 @@ for (const digest of ["1", "0"]) {
 	});
 }
 
+// Issue #45 port: the adopted replacement received the as-if-fresh variant
+// (the full current system prompt block), so its record claims that prompt
+// as a fresh baseline instead of carrying the dead binding's stored hash -
+// the next plain turn must not re-ship the same prompt as an update.
+test("[acp] load-failure fallback: an adopted replacement claims the system prompt it received", async () => {
+	await withEnv({ AGY_DIGEST: "1", AGY_SYSTEM_PROMPT: "on" }, async () => {
+		const SYS1 = "You are pi. Follow AGENTS.md.";
+		const SYS2 = "You are pi in plan mode. Read-only until the plan is approved.";
+		const { d, store, streamSimple } = takeoverStream();
+		const sessionId = "fallback-adopt-sys";
+		const opts = { ...options, sessionId } as unknown as SimpleStreamOptions;
+		const ctx = (systemPrompt: string, messages: Message[]) => normalizeContext({ systemPrompt, messages });
+		const bind: Message[] = [{ role: "user", content: "set up the parser", timestamp: RT } as Message];
+		const foreignTail: Message[] = [
+			...bind,
+			ownText("parser scaffolded", RT + 1),
+			{ role: "user", content: "now fix the failing parser tests", timestamp: RT + 2 } as Message,
+			foreignToolCall("running the suite", "call-g1", RT + 3),
+			bashToolResult("call-g1", "3 failures in parser.test.ts", RT + 4),
+		];
+		assert.deepEqual(await collect(streamSimple(model, ctx(SYS1, bind), opts)), []);
+		assert.equal(store.get(`sid:${sessionId}@acp`)?.systemPromptHash, hashSysPrompt(SYS1));
+		d.loadFailTo = "conv-2";
+		assert.deepEqual(await collect(streamSimple(model, ctx(SYS2, foreignTail), opts)), []);
+		assert.ok(d.requests[1].fallback?.prompt.includes(SYS2), "the replacement received the current prompt");
+		const rec = store.get(`sid:${sessionId}@acp`);
+		assert.equal(rec?.conversationId, "conv-2");
+		assert.equal(rec?.systemPromptHash, hashSysPrompt(SYS2));
+		assert.equal(rec?.systemPromptUpdates, 0);
+		const next: Message[] = [
+			...foreignTail,
+			ownText("fixed the three failures", RT + 5),
+			{ role: "user", content: "now update the changelog", timestamp: RT + 6 } as Message,
+		];
+		assert.deepEqual(await collect(streamSimple(model, ctx(SYS2, next), opts)), []);
+		assert.equal(d.requests[2].conversationId, "conv-2");
+		assert.ok(!d.requests[2].prompt.includes(SYSTEM_PROMPT_UPDATE_PREAMBLE), "no duplicate update of the delivered prompt");
+	});
+});
+
 // --- Review round 2: an undelivered summary must not starve the request ---
 
 const SUMMARY_PREFIX =
@@ -1537,32 +1519,10 @@ for (const maxChars of [8_000, 24_000]) {
 	});
 }
 
-test("[stream-json] handoff bytes: a compaction takeover with a multibyte 25k summary keeps the request within the byte cap", async () => {
-	await withEnv({ AGY_SYSTEM_PROMPT: "off" }, async () => {
-		const requests: DriverTurnRequest[] = [];
-		const driver = recordingDriver(requests, "conv-h");
-		const streamSimple = makeStreamSimple(driver, new ToolRoundTrips(driver), new SessionStore(tmpStorePath()), "stream-json");
-		const errors = await collect(
-			streamSimple(
-				model,
-				normalizeContext({ systemPrompt: undefined, messages: compactedTail("要".repeat(25_000)) }),
-				{ ...options, sessionId: "bytes-summary" } as unknown as SimpleStreamOptions,
-			),
-		);
-		assert.deepEqual(errors, []);
-		const prompt = requests[0].prompt;
-		assert.ok(prompt.includes("[pi compaction summary]"));
-		assert.ok(prompt.includes("now migrate the config loader"), "the request survives the summary");
-		assert.ok(prompt.includes("loader.ts: 212 lines"));
-		assert.ok(Buffer.byteLength(prompt, "utf8") <= STREAM_JSON_PROMPT_CAP);
-	});
-});
-
-// --- Takeover steering: a load-failure swap delivers the full history -------
 
 test("[acp sync] takeover steering: an agy-only continue whose load failure swaps in the full history does not re-send its user messages", async () => {
 	await withEnv({ AGY_HANDOFF: "sync", AGY_SYSTEM_PROMPT: "off" }, async () => {
-		const { d, store, streamSimple } = takeoverStream("acp");
+		const { d, store, streamSimple } = takeoverStream();
 		const sessionId = "steer-sync-swap";
 		const opts = { ...options, sessionId } as unknown as SimpleStreamOptions;
 		const ctx = (messages: Message[]) => normalizeContext({ systemPrompt: undefined, messages });

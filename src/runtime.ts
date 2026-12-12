@@ -9,9 +9,9 @@
 //
 // One realm per JS realm (globalThis) owns the shared pieces:
 //   - SessionStore (single writer per sessions.json);
-//   - one stable streamSimple that routes each call by options.sessionId;
+//   - one stable streamSimple that routes by summary signal or sessionId;
 //   - one MCP listener with per-session route tokens (sessions use their own
-//     token in ACP mcpServers / isolated stream-json home; shared per-realm
+//     token in ACP mcpServers; shared per-realm
 //     artifacts carry realmToken and resolve to the active streaming session);
 //   - refcounted teardown of per-realm artifacts when the last session leaves.
 
@@ -34,14 +34,13 @@ import { SessionStore } from "./sessions.js";
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
 const REALM_PROTOCOL_KEY = Symbol.for("pi-antigravity-bridge.realm.protocol");
-// Bump whenever SessionStore's persisted metadata contract changes incompatibly
-// (v3 adds __clearId__ alongside __clearEpoch__ so recreated stores never match
-// stale turn fences).
-const REALM_PROTOCOL_VERSION = 3;
+// v4 requires summary ownership at the shared dispatcher. An older live
+// realm cannot safely route a summary with a generated session ID.
+const REALM_PROTOCOL_VERSION = 4;
 const LEGACY_ACTIVE_KEY = Symbol.for("pi-antigravity-bridge:active");
 
 export const REALM_UPGRADE_RESTART_MESSAGE =
-	"Antigravity bridge was upgraded in place while an older runtime is still loaded; restart Pi to use the upgraded session store.";
+	"Antigravity bridge was upgraded in place while an older runtime is still loaded; restart Pi to use the upgraded bridge.";
 
 /** The approval hook script of this realm (one per process, realmToken embedded). */
 export function approvalHookScriptPath(): string {
@@ -90,6 +89,7 @@ export interface BridgeAttachResult {
 }
 
 export interface RealmSession {
+	claimSummary(signal: AbortSignal): void;
 	attachBridge(deps: McpBridgeDeps, log: (event: string, data?: unknown) => void): Promise<BridgeAttachResult>;
 	leave(): Promise<void>;
 }
@@ -116,6 +116,7 @@ class Realm implements BridgeRealm {
 	readonly [REALM_PROTOCOL_KEY] = REALM_PROTOCOL_VERSION;
 	#store: SessionStore | undefined;
 	readonly #members = new Set<Member>();
+	readonly #summaries = new WeakMap<AbortSignal, Member>();
 	#starting: Promise<McpStartResult> | null = null;
 	#server: McpServerHandle | null = null;
 	#closing: Promise<void> = Promise.resolve();
@@ -126,6 +127,13 @@ class Realm implements BridgeRealm {
 	}
 
 	readonly streamSimple: BridgeStreamSimple = (model, context, options) => {
+		// Pi can issue multiple summaries and retry each with the same signal
+		// but different routing IDs. Never send a departed owner's work to a peer.
+		const owner = options?.signal && this.#summaries.get(options.signal);
+		if (owner) {
+			if (!this.#members.has(owner)) return refusedStream(model, "Antigravity bridge: summary session closed");
+			return owner.port.streamSimple(model, context, { ...options, disableContinuation: true });
+		}
 		const member = this.#memberFor(options?.sessionId);
 		if (!member) return refusedStream(model, "Antigravity bridge: no live session in this process");
 		return member.port.streamSimple(model, context, options);
@@ -137,6 +145,7 @@ class Realm implements BridgeRealm {
 		let left = false;
 		return {
 			attachBridge: (deps, log) => this.#attach(member, deps, log),
+			claimSummary: (signal) => { this.#summaries.set(signal, member); },
 			leave: async () => {
 				if (left) return;
 				left = true;

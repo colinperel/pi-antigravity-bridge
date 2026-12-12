@@ -11,10 +11,13 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { detectQuotaNotice, quotaErrorMessage } from "../src/quota-notice.js";
+import { detectQuotaNotice, detectStrictQuotaNotice, quotaErrorMessage } from "../src/quota-notice.js";
 
 const ISSUE_NOTICE =
 	"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 153h38m14s";
+
+const THIRD_PARTY_NOTICE =
+	"⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 40h2m16s.";
 
 function errorOf(errorMessage: string): AssistantMessage {
 	return { stopReason: "error", errorMessage } as AssistantMessage;
@@ -51,6 +54,66 @@ test("detectQuotaNotice: mid-sentence quota mention does not match", () => {
 	assert.equal(detectQuotaNotice("The quota resets every week; here is how to check it."), undefined);
 });
 
+test("detectQuotaNotice: hyphenated third-party notice from issue #39", () => {
+	const notice = detectQuotaNotice(THIRD_PARTY_NOTICE);
+	assert.ok(notice);
+	assert.equal(notice.resetsIn, "40h2m16s");
+});
+
+test("detectQuotaNotice: hyphenated prefix without reset clause", () => {
+	const notice = detectQuotaNotice("Third-party quota reached.");
+	assert.ok(notice);
+	assert.equal(notice.resetsIn, undefined);
+});
+
+test("detectQuotaNotice: uppercase hyphenated prefix, no emoji", () => {
+	assert.ok(detectQuotaNotice("THIRD-PARTY QUOTA EXHAUSTED"));
+});
+
+test("detectQuotaNotice: hyphenated word mid-sentence does not match", () => {
+	assert.equal(detectQuotaNotice("The third-party quota resets every week; here is how to check it."), undefined);
+});
+
+test("detectQuotaNotice: hyphen cannot open the prefix word", () => {
+	assert.equal(detectQuotaNotice("-- quota reached"), undefined);
+});
+
+// Fork guard: the quota phrase must close its sentence. Ordinary prose that
+// opens with the phrase and continues it is a reply, even on a text-only turn.
+test("detectQuotaNotice: prose that opens with the phrase does not match", () => {
+	assert.equal(detectQuotaNotice("Quota exceeded is an example of an error message."), undefined);
+	assert.equal(detectQuotaNotice("⚠ Quota exceeded errors come from the provider, not from pi."), undefined);
+	assert.equal(detectQuotaNotice("Quota reached events are logged in the daily log."), undefined);
+	assert.equal(detectQuotaNotice("Quota exceeded for this model is a common error string."), undefined);
+});
+
+test("detectQuotaNotice: real notice variants keep matching", () => {
+	assert.ok(detectQuotaNotice("Individual quota reached. Please upgrade your subscription to increase your limits."));
+	assert.equal(detectQuotaNotice("Third-party quota reached. Resets in 2h.")?.resetsIn, "2h");
+	assert.equal(detectQuotaNotice("⚠ Quota limit reached! Resets in 15m")?.resetsIn, "15m");
+	assert.ok(detectQuotaNotice("Quota exceeded"));
+});
+
+test("detectQuotaNotice: a unitless reset number is not an interval", () => {
+	const notice = detectQuotaNotice("Daily quota reached. Resets in 3 hours.");
+	assert.ok(notice);
+	assert.equal(notice.resetsIn, undefined);
+});
+
+test("detectQuotaNotice: long third-party answer stays rejected", () => {
+	const body = `${"Third-party quota discussion. ".repeat(30)}⚠ Third-party quota reached. Resets in 40h2m16s`;
+	assert.equal(detectQuotaNotice(body), undefined);
+});
+
+test("quotaErrorMessage: third-party notice stays retryable and unechoed", () => {
+	const notice = detectQuotaNotice(THIRD_PARTY_NOTICE);
+	assert.ok(notice);
+	const message = quotaErrorMessage(notice);
+	assert.equal(isRetryableAssistantError(errorOf(message)), true);
+	assert.match(message, /40h2m16s/);
+	assert.equal(message.includes("Third-party"), false);
+});
+
 test("detectQuotaNotice: empty response", () => {
 	assert.equal(detectQuotaNotice(""), undefined);
 	assert.equal(detectQuotaNotice("   \n"), undefined);
@@ -74,4 +137,15 @@ test("quotaErrorMessage: omits the reset clause when absent", () => {
 	const message = quotaErrorMessage(notice);
 	assert.equal(isRetryableAssistantError(errorOf(message)), true);
 	assert.equal(message.includes("resets in"), false);
+});
+
+test("detectStrictQuotaNotice: both known agy copies match", () => {
+	assert.equal(detectStrictQuotaNotice(ISSUE_NOTICE)?.resetsIn, "153h38m14s");
+	assert.equal(detectStrictQuotaNotice(THIRD_PARTY_NOTICE)?.resetsIn, "40h2m16s");
+});
+
+test("detectStrictQuotaNotice: loose notice, long and mid-sentence texts do not match", () => {
+	assert.equal(detectStrictQuotaNotice("Daily quota reached for this model. Try again tomorrow."), undefined);
+	assert.equal(detectStrictQuotaNotice(`The API said: ${ISSUE_NOTICE}`), undefined);
+	assert.equal(detectStrictQuotaNotice(`${ISSUE_NOTICE} ${"x".repeat(400)}`), undefined);
 });

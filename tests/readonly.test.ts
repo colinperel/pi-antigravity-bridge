@@ -16,7 +16,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadConfig, saveConfig } from "../src/config.js";
 import { createStreamSimple, ToolRoundTrips } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { StreamDriver, DriverTurnRequest } from "../src/driver.js";
+import type { TurnDriver, DriverTurnRequest } from "../src/driver-types.js";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import { normalizeContext, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 
@@ -163,7 +163,7 @@ function contextWith(prompt: string): TranscriptContext {
 	});
 }
 
-function capturingDriver(seen: { opts?: DriverTurnRequest }): StreamDriver {
+function capturingDriver(seen: { opts?: DriverTurnRequest }): TurnDriver {
 	return {
 		run: async (opts: DriverTurnRequest) => {
 			seen.opts = opts;
@@ -174,11 +174,11 @@ function capturingDriver(seen: { opts?: DriverTurnRequest }): StreamDriver {
 				pushExternal: () => {},
 			};
 		},
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 }
 
 async function captureTurn(
-	engine: "stream-json" | "acp",
+
 	gateUnavailable?: () => string | undefined,
 ): Promise<{ opts?: DriverTurnRequest; events: unknown[] }> {
 	const seen: { opts?: DriverTurnRequest } = {};
@@ -189,11 +189,7 @@ async function captureTurn(
 		entries: [],
 		store: new SessionStore(path.join(roDir, "sessions.json")),
 		driver,
-		// Give the acp path its own captured driver so an acp regression that
-		// skipped the refusal would land here, not silently in deps.driver.
-		acpDriver: engine === "acp" ? capturingDriver(seen) : undefined,
 		roundTrips: new ToolRoundTrips(driver),
-		engine,
 		gateUnavailable,
 	});
 	const stream = streamSimple(
@@ -206,25 +202,9 @@ async function captureTurn(
 	return { opts: seen.opts, events };
 }
 
-test("provider: readOnly turn is refused on stream-json (fail-closed, no driver run)", async () => {
-	await withEnvs({ AGY_READONLY: "1", AGY_MODE: "accept-edits" }, async () => {
-		const { opts, events } = await captureTurn("stream-json");
-		assert.equal(opts, undefined, "refused turns must not reach the driver");
-		assert.match(JSON.stringify(events), /readOnly cannot be enforced on provider turns/);
-	});
-});
-
-test("provider: /agy mode plan is refused on stream-json too (probed: writes execute anyway)", async () => {
-	await withEnvs({ AGY_READONLY: "0", AGY_MODE: "plan" }, async () => {
-		const { opts, events } = await captureTurn("stream-json");
-		assert.equal(opts, undefined);
-		assert.match(JSON.stringify(events), /Plan mode cannot be enforced on provider turns/);
-	});
-});
-
 test("provider: plan turn is refused on ACP (unified message)", async () => {
 	await withEnvs({ AGY_READONLY: "0", AGY_MODE: "plan" }, async () => {
-		const { opts, events } = await captureTurn("acp");
+		const { opts, events } = await captureTurn();
 		assert.equal(opts, undefined);
 		assert.match(JSON.stringify(events), /Plan mode cannot be enforced on provider turns/);
 	});
@@ -232,7 +212,7 @@ test("provider: plan turn is refused on ACP (unified message)", async () => {
 
 test("provider: readOnly on ACP refuses with the readOnly message", async () => {
 	await withEnvs({ AGY_READONLY: "1", AGY_MODE: "accept-edits" }, async () => {
-		const { opts, events } = await captureTurn("acp");
+		const { opts, events } = await captureTurn();
 		assert.equal(opts, undefined);
 		assert.match(JSON.stringify(events), /readOnly cannot be enforced on provider turns/);
 	});
@@ -240,7 +220,7 @@ test("provider: readOnly on ACP refuses with the readOnly message", async () => 
 
 test("provider: readOnly wins over mode plan in the refusal message", async () => {
 	await withEnvs({ AGY_READONLY: "1", AGY_MODE: "plan" }, async () => {
-		const { events } = await captureTurn("stream-json");
+		const { events } = await captureTurn();
 		const s = JSON.stringify(events);
 		assert.match(s, /readOnly cannot be enforced on provider turns/);
 		assert.doesNotMatch(s, /Plan mode cannot be enforced/);
@@ -249,27 +229,25 @@ test("provider: readOnly wins over mode plan in the refusal message", async () =
 
 test("provider: refusals finalize exactly once (single occurrence of the message)", async () => {
 	await withEnvs({ AGY_READONLY: "1", AGY_MODE: "accept-edits" }, async () => {
-		const { events } = await captureTurn("stream-json");
+		const { events } = await captureTurn();
 		const occurrences = (JSON.stringify(events).match(/readOnly cannot be enforced on provider turns/g) || []).length;
 		assert.equal(occurrences, 1, "the refusal text must appear exactly once in the stream");
 	});
 });
 
-test("provider: a required approval gate that is not staged refuses the turn on both engines", async () => {
+test("provider: a required approval gate that is not staged refuses the turn on ACP", async () => {
 	await withEnvs({ AGY_READONLY: "0", AGY_MODE: "accept-edits" }, async () => {
-		for (const engine of ["stream-json", "acp"] as const) {
-			const { opts, events } = await captureTurn(engine, () => "MCP listener failed: test");
-			assert.equal(opts, undefined, `${engine}: an ungated turn must not reach the driver`);
-			assert.match(JSON.stringify(events), /approval gate is required but not active \(MCP listener failed: test\)/);
-		}
-		const { opts } = await captureTurn("stream-json", () => undefined);
+		const refusal = await captureTurn(() => "MCP listener failed: test");
+		assert.equal(refusal.opts, undefined, "an ungated turn must not reach the driver");
+		assert.match(JSON.stringify(refusal.events), /approval gate is required but not active \(MCP listener failed: test\)/);
+		const { opts } = await captureTurn(() => undefined);
 		assert.ok(opts, "a staged (or unrequired) gate must not refuse");
 	});
 });
 
 test("provider: normal accept-edits turn still reaches the driver unchanged", async () => {
 	await withEnvs({ AGY_READONLY: "0", AGY_MODE: "accept-edits" }, async () => {
-		const { opts } = await captureTurn("stream-json");
+		const { opts } = await captureTurn();
 		assert.ok(opts, "the working config must not be refused");
 		assert.equal(opts.mode, "accept-edits");
 	});

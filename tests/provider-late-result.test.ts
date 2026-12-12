@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { FRESH_DIGEST_PREAMBLE, HANDOFF_RESUME_PROMPT, ToolRoundTrips, createStreamSimple } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
+import type { TurnDriver, DriverActivity, DriverTurnRequest } from "../src/driver-types.js";
 
 const model: Model<Api> = {
 	id: "gemini-flash",
@@ -64,7 +64,7 @@ function fakeDriver(seen: { opts?: DriverTurnRequest }) {
 			seen.opts = opts;
 			return fakeHandle;
 		},
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 }
 
 /** Park a bridge call, then fail it the way the abort/timeout/recycle paths
@@ -92,7 +92,7 @@ function toolResultMessage(callId: string, text: string, isError = false): Messa
 
 /** Run one scripted turn through streamSimple; returns the driver request the
  *  provider handed over plus any error events. */
-function makeStreamSimple(driver: StreamDriver, rt: ToolRoundTrips) {
+function makeStreamSimple(driver: TurnDriver, rt: ToolRoundTrips) {
 	return createStreamSimple({
 		entries: [{ full: "gemini-3.6-flash", id: "gemini-flash" }],
 		store: new SessionStore(tmpStorePath()),
@@ -163,15 +163,9 @@ test("late delivery: incident repro, tool result after park death runs as a new 
 	assert.match(seen.opts.prompt, /agy disconnected before the tool result arrived/);
 	assert.match(seen.opts.prompt, /pi tool "AskClaude":/);
 	assert.match(seen.opts.prompt, /REVIEW OUTPUT/);
-	// The old user message rides the DIGEST (history context), not the
-	// dispatched instruction: the late-delivery framing is the payload, and
-	// the trailing user run stays empty here.
-	assert.ok(seen.opts.prompt.includes(FRESH_DIGEST_PREAMBLE));
-	assert.ok(seen.opts.prompt.includes("peer review wp-plugin"));
-	assert.ok(
-		seen.opts.prompt.indexOf("peer review wp-plugin") < seen.opts.prompt.indexOf("Late tool delivery"),
-		"digest history precedes the late framing",
-	);
+	assert.ok(seen.opts.contextBlock?.text.includes(FRESH_DIGEST_PREAMBLE));
+	assert.ok(seen.opts.contextBlock?.text.includes("peer review wp-plugin"));
+	assert.doesNotMatch(seen.opts.prompt, /peer review wp-plugin/);
 	// Tombstone consumed: no double delivery.
 	assert.deepEqual(rt.deadIds, []);
 });

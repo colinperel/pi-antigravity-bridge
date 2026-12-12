@@ -13,7 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { normalizeAgyAgentName } from "./agents.js";
+
 import { writeJsonAtomic } from "./atomic-write.js";
 
 /** pi's agent dir (env override PI_CODING_AGENT_DIR, else ~/.pi/agent); every
@@ -40,8 +40,8 @@ export function logsDir(agentDir: string = getAgentDir()): string {
 	return path.join(extensionsDataDir(agentDir), "logs");
 }
 
-/** Native `agy acp` is the default for new installs; stream-json remains
- *  a fully supported fallback. */
+/** Retain legacy values for migration and saved binding isolation. */
+export const LEGACY_ENGINE_MESSAGE = "The stream-json provider is retired. Unset AGY_ENGINE if set, then run /agy engine acp. CLI delegation remains available.";
 export const ENGINES = ["acp", "stream-json"] as const;
 export type Engine = (typeof ENGINES)[number];
 
@@ -103,14 +103,13 @@ export interface AcpConfig {
 }
 
 export interface AgyConfig {
-	/** Engine. Switching requires a pi restart (drivers wire at load). */
+	/** Legacy selections remain readable so migration stays explicit. */
 	engine: Engine;
-	/** Official-server ACP engine options (used when engine = "acp"). */
+	/** Official-server ACP options. */
 	acp: AcpConfig;
 	mode: AgyMode;
 	/** Fresh-conversation handoff style. "digest" (default) ships the bounded
-	 *  context digest; "sync" ships canonical history checkpoints (ACP only —
-	 *  stream-json keeps the digest path regardless). AGY_HANDOFF=sync opts in. */
+	 *  context digest; "sync" ships canonical history checkpoints (AGY_HANDOFF=sync). */
 	handoff: "digest" | "sync";
 	/** Fail-closed kill switch for provider turns. ON = every provider turn
 	 *  is refused visibly: the agy CLI has no review-only enforcement on any
@@ -149,23 +148,16 @@ export interface AgyConfig {
 	 *  on the installed pi. The notice never repeats; /agy patch-cleanup is
 	 *  always available. */
 	patchCleanupNotified?: boolean;
-	/** Consent record for the stream-json warning modal (google-antigravity/
-	 *  antigravity-cli#1890: 4x custom-agent quota rate on agy 1.5.17+, and the
-	 *  engine runs outside Google's sanctioned integration surface). Set when
-	 *  the user explicitly keeps stream-json or switches away; absent/false
-	 *  re-asks on the next TUI start. Never set by headless runs. */
-	streamJsonAcknowledged?: boolean;
+
 	/** config.json values that were present but unparseable and fell back or
 	 *  failed closed (issue #23). Surfaced by /agy doctor; undefined when
 	 *  every value parsed. Computed per load, never persisted by saveConfig. */
 	parseWarnings?: string[];
-	/** Custom agy agent for stream-json turns (`--agent`, /agy agent).
-	 *  Absent = agy's default agent. ACP turns ignore it (no protocol slot). */
-	agent?: string;
+
 	/** Which pi tools the MCP bridge exposes to agy: "none" (bridge off),
 	 *  "all" (every registered non-core-builtin tool incl. other Ask*
-	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair on
-	 *  both engines, and ACP declares the seven default builtins directly;
+	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair,
+	 *  and ACP declares the seven default builtins directly;
 	 *  default - users expect the bridge working out of the box, and the
 	 *  "mcp" surface serves an empty catalog on installs without
 	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools, pi 1.x builtin MCP and
@@ -207,7 +199,7 @@ export interface AgyConfig {
 	 *  digest (per-turn) is not. Turn off for agy-native behavior (agy's own
 	 *  system prompt only). */
 	systemPrompt: boolean;
-	/** Overall cap on ONE agy turn in minutes, both engines. When it fires, the
+	/** Overall cap on ONE agy turn in minutes. When it fires, the
 	 *  bridge kills the agy process mid-task ("ACP turn exceeded the Xm
 	 *  deadline" / "agy exceeded the Xm turn timeout"). The ACP server binary
 	 *  exposes no timeout flag of its own (--helpfull: debug/notices only), so
@@ -222,7 +214,7 @@ export interface AgyConfig {
 	 *  a hung server either way. Next-turn effect. Env AGY_TURN_TIMEOUT_MIN
 	 *  wins over the file. */
 	turnTimeoutMin: number;
-	/** Silence cap in minutes, both engines: no stream-json stdout / no ACP
+	/** Silence cap in minutes: no ACP
 	 *  session/update for this long fails the turn as a stall. Default 5;
 	 *  0 disables the guard. Next-turn effect.
 	 *  Env AGY_INACTIVITY_TIMEOUT_MIN wins over the file. */
@@ -530,12 +522,6 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		: parseBoolish(fileAcp.sessionRetryOnTimeout, "acp.sessionRetryOnTimeout", DEFAULTS.acp.sessionRetryOnTimeout, parseWarnings);
 	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout };
 
-	// Custom agent for stream-json turns (--agent). Env wins over the file
-	// (same pattern as mode). Normalized (trim/cap/control-strip); an empty
-	// result means agy's default agent.
-	const agentRaw: unknown = process.env.AGY_AGENT ?? file.agent;
-	const agent = normalizeAgyAgentName(typeof agentRaw === "string" ? agentRaw : undefined);
-
 	return {
 		engine,
 		acp,
@@ -553,10 +539,9 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		systemPrompt,
 		turnTimeoutMin,
 		inactivityTimeoutMin,
-		agent,
 		approvals: { gateMode, mode: gateAskMode },
 		patchCleanupNotified: file.patchCleanupNotified === true,
-		streamJsonAcknowledged: file.streamJsonAcknowledged === true,
+
 		parseWarnings: parseWarnings.length > 0 ? parseWarnings : undefined,
 	};
 }
@@ -575,7 +560,11 @@ function narrowEngine(raw: string): Engine {
  *  disk on any unrelated save, outliving the env var). Nested objects are
  *  re-normalized to their known keys: a raw passthrough would resurrect
  *  legacy keys (acp.permissions) that loadConfig normalization drops. */
-export type ConfigPatch = Partial<Omit<AgyConfig, "acp" | "parseWarnings">> & { acp?: Partial<AcpConfig> };
+export type ConfigPatch = Partial<Omit<AgyConfig, "acp" | "parseWarnings">> & {
+	acp?: Partial<AcpConfig>;
+	/** /agy agent off can delete a legacy file key, never select an agent. */
+	agent?: undefined;
+};
 
 export function saveConfig(patch: ConfigPatch, configFile: string = configPath()): AgyConfig {
 	const file = readConfigFile(configFile);

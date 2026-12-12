@@ -1,7 +1,4 @@
-// Image delivery through streamSimple: user-attached image blocks on the
-// stream-json engine (staged to temp files, prompt names the paths), native
-// passthrough on ACP, and image-bearing late/stranded redeliveries (the
-// model never polled, so the pixels must ride the next driver.run).
+// ACP image delivery on ordinary turns and after bridge parks.
 //
 // Regression source: 2026-10-22 couch session — gemini-3.8-flash read a
 // screenshot, the park escalated, the model never called bridge_poll_result,
@@ -24,7 +21,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { ToolRoundTrips, createStreamSimple, sessionKey } from "../src/provider.js";
 import { SessionStore } from "../src/sessions.js";
-import type { StreamDriver, DriverActivity, DriverTurnRequest } from "../src/driver.js";
+import type { TurnDriver, DriverActivity, DriverTurnRequest } from "../src/driver-types.js";
 
 const model: Model<Api> = {
 	id: "gemini-flash",
@@ -62,15 +59,15 @@ function fakeDriver(seen: { opts?: DriverTurnRequest }) {
 			seen.opts = opts;
 			return fakeHandle;
 		},
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 }
 
-function userMessageWithImage(): Message {
+function userMessageWithImage(data = IMG.data): Message {
 	return {
 		role: "user",
 		content: [
 			{ type: "text", text: "what does this say?" },
-			{ type: "image", data: IMG.data, mimeType: IMG.mimeType },
+			{ type: "image", data, mimeType: IMG.mimeType },
 		],
 		timestamp: Date.now(),
 	} as unknown as Message;
@@ -89,20 +86,16 @@ function toolResultMessage(callId: string, text: string, withImage = false): Mes
 }
 
 function makeStreamSimple(
-	driver: StreamDriver,
+	driver: TurnDriver,
 	rt: ToolRoundTrips,
-	engine?: "stream-json" | "acp",
+
 	store?: SessionStore,
 ) {
 	return createStreamSimple({
 		entries: [{ full: "gemini-3.8-flash-high", id: "gemini-flash" }],
 		store: store ?? new SessionStore(tmpStorePath()),
 		driver,
-		// The inner engine label is by object identity (selected ===
-		// acpDriver), so an acp run needs the same stub in both slots.
-		...(engine === "acp" ? { acpDriver: driver } : {}),
 		roundTrips: rt,
-		...(engine ? { engine } : {}),
 	});
 }
 
@@ -114,22 +107,18 @@ async function collect(stream: ReturnType<ReturnType<typeof createStreamSimple>>
 	return errors;
 }
 
-test("stream-json: user image blocks stage to disk and the prompt names the paths", async () => {
+
+test("oversized image refuses the complete turn before dispatch without claiming a binding", async () => {
 	const seen: { opts?: DriverTurnRequest } = {};
 	const driver = fakeDriver(seen);
-	const rt = new ToolRoundTrips(driver);
-	const context: TranscriptContext = normalizeContext({
-		systemPrompt: undefined,
-		messages: [userMessageWithImage()],
-	});
-	const errors = await collect(makeStreamSimple(driver, rt)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
-	assert.equal(errors.length, 0);
-	assert.ok(seen.opts, "driver.run was called");
-	assert.match(seen.opts.prompt, /pi-bridge-img-/);
-	assert.match(seen.opts.prompt, /read tool/i);
-	const staged = seen.opts.prompt.match(/(\/[^\s]*pi-bridge-img-[^\s]*image-1\.png)/);
-	assert.ok(staged, "prompt carries the staged path");
-	assert.deepEqual(fs.readFileSync(staged[1]), Buffer.from("png-pixels-0"));
+	const store = new SessionStore(tmpStorePath());
+	const stream = makeStreamSimple(driver, new ToolRoundTrips(driver), store);
+	const errors = await collect(stream(model, normalizeContext({
+		messages: [userMessageWithImage("A".repeat(3_200_000))],
+	})));
+	assert.equal(seen.opts === undefined, true);
+	assert.equal(store.size, 0);
+	assert.match(errors[0]?.errorMessage ?? "", /outbound frame budget.*resize/i);
 });
 
 test("acp: user image blocks ride request.images with no staging note", async () => {
@@ -140,15 +129,15 @@ test("acp: user image blocks ride request.images with no staging note", async ()
 		systemPrompt: undefined,
 		messages: [userMessageWithImage()],
 	});
-	const errors = await collect(makeStreamSimple(driver, rt, "acp")(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
+	const errors = await collect(makeStreamSimple(driver, rt)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
 	assert.equal(errors.length, 0);
 	assert.ok(seen.opts);
 	assert.deepEqual(seen.opts.images, [IMG]);
-	assert.equal(seen.opts.prompt.includes("pi-bridge-img-"), false);
+	assert.doesNotMatch(seen.opts.prompt, /pi-bridge-img-/);
 });
 
 test("late delivery: a tombstoned image result redelivers its image", async () => {
-	for (const engine of ["acp", "stream-json"] as const) {
+	{
 		const seen: { opts?: DriverTurnRequest } = {};
 		const driver = fakeDriver(seen);
 		const rt = new ToolRoundTrips(driver);
@@ -164,19 +153,17 @@ test("late delivery: a tombstoned image result redelivers its image", async () =
 			systemPrompt: undefined,
 			messages: [toolResultMessage("call-1", "Read image file [image/png]", true)],
 		});
-		const errors = await collect(makeStreamSimple(driver, rt, engine)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
+		const errors = await collect(makeStreamSimple(driver, rt)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
 		assert.equal(errors.length, 0);
 		assert.ok(seen.opts);
 		assert.match(seen.opts.prompt, /Late tool delivery/);
-		// Images ride driver.run on both engines; on stream-json the prompt also
-		// names the staged file (the turn input is text-only), on ACP it must not.
 		assert.deepEqual(seen.opts.images, [IMG]);
-		assert.equal(seen.opts.prompt.includes("pi-bridge-img-"), engine === "stream-json");
+		assert.doesNotMatch(seen.opts.prompt, /pi-bridge-img-/);
 	}
 });
 
 test("stranded escalated image result redelivers via a new prompt carrying the image", async () => {
-	for (const engine of ["acp", "stream-json"] as const) {
+	{
 		const seen: { opts?: DriverTurnRequest } = {};
 		const driver = fakeDriver(seen);
 		const rt = new ToolRoundTrips(driver, undefined, { escalateAfterMs: 5 });
@@ -189,23 +176,23 @@ test("stranded escalated image result redelivers via a new prompt carrying the i
 		rt.stampConversation("conv-1");
 		rt.resolve("call-9", "Read image file [image/png]", false, [IMG]);
 		const store = new SessionStore(tmpStorePath());
-		const key = sessionKey({ cwd: process.cwd() } as unknown as SimpleStreamOptions, process.cwd(), engine);
+		const key = sessionKey({ cwd: process.cwd() } as unknown as SimpleStreamOptions, process.cwd(), "acp");
 		store.set(key, { conversationId: "conv-1", lastStepIdx: 0, lastMessageCount: 0 });
 		await store.flush();
 		const context: TranscriptContext = normalizeContext({
 			systemPrompt: undefined,
 			messages: [{ role: "user", content: "also check the build", timestamp: Date.now() }],
 		});
-		const errors = await collect(makeStreamSimple(driver, rt, engine, store)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
+		const errors = await collect(makeStreamSimple(driver, rt, store)(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
 		assert.equal(errors.length, 0);
 		assert.ok(seen.opts);
 		assert.match(seen.opts.prompt, /settled after your turn ended/);
 		assert.deepEqual(seen.opts.images, [IMG]);
-		assert.equal(seen.opts.prompt.includes("pi-bridge-img-"), engine === "stream-json");
+		assert.doesNotMatch(seen.opts.prompt, /pi-bridge-img-/);
 	}
 });
 
-test("more sweep: an image result stranded mid-turn redelivers with its image on stream-json", async () => {
+test("more sweep: an image result stranded mid-turn redelivers with its image on ACP", async () => {
 	// Live-turn reentry harness: pass 1 must go live FIRST (past its start-time
 	// claim point, with an empty registry), THEN the bridge call parks,
 	// escalates and settles — that is the production order for a result
@@ -230,10 +217,10 @@ test("more sweep: an image result stranded mid-turn redelivers with its image on
 			seen.opts = opts;
 			return handle;
 		},
-	} as unknown as StreamDriver;
+	} as unknown as TurnDriver;
 	const rt = new ToolRoundTrips(driver, undefined, { escalateAfterMs: 5 });
 	const pass1 = collect(
-		makeStreamSimple(driver, rt, "stream-json")(model, normalizeContext({ systemPrompt: undefined, messages: [{ role: "user", content: "kick off", timestamp: Date.now() }] }), { cwd: process.cwd() } as unknown as SimpleStreamOptions),
+		makeStreamSimple(driver, rt)(model, normalizeContext({ systemPrompt: undefined, messages: [{ role: "user", content: "kick off", timestamp: Date.now() }] }), { cwd: process.cwd() } as unknown as SimpleStreamOptions),
 	);
 	await new Promise((r) => setTimeout(r, 10));
 	const parked = rt.onToolCall("call-9", "read", { path: "/tmp/shot.png" }, new AbortController().signal);
@@ -243,44 +230,12 @@ test("more sweep: an image result stranded mid-turn redelivers with its image on
 	rt.stampConversation("conv-1");
 	rt.resolve("call-9", "Read image file [image/png]", false, [IMG]);
 	const errors2 = await collect(
-		makeStreamSimple(driver, rt, "stream-json")(model, normalizeContext({ systemPrompt: undefined, messages: [toolResultMessage("call-9", "Read image file [image/png]", true)] }), { cwd: process.cwd() } as unknown as SimpleStreamOptions),
+		makeStreamSimple(driver, rt)(model, normalizeContext({ systemPrompt: undefined, messages: [toolResultMessage("call-9", "Read image file [image/png]", true)] }), { cwd: process.cwd() } as unknown as SimpleStreamOptions),
 	);
 	assert.equal(errors2.length, 0, errors2.map((e) => String(e)).join("; "));
 	await pass1;
 	assert.ok(seen.opts);
 	assert.match(seen.opts.prompt, /settled after your turn ended/);
-	assert.match(seen.opts.prompt, /pi-bridge-img-.*image-1\.png/s);
+	assert.doesNotMatch(seen.opts.prompt, /pi-bridge-img-/);
 	assert.deepEqual(seen.opts.images, [IMG]);
-});
-
-test("stream-json: a staging failure degrades with an explicit undelivered note, not silence", async () => {
-	// The store path must exist BEFORE the override: os.tmpdir() reads TMPDIR
-	// live, and the store's mkdtemp would fail with the same bad root.
-	const store = new SessionStore(tmpStorePath());
-	const prevTmp = process.env.TMPDIR;
-	process.env.TMPDIR = path.join(os.tmpdir(), "agy-imgfail-missing-root", "subdir");
-	try {
-		const seen: { opts?: DriverTurnRequest } = {};
-		const driver = fakeDriver(seen);
-		const rt = new ToolRoundTrips(driver);
-		const context: TranscriptContext = normalizeContext({
-			systemPrompt: undefined,
-			messages: [userMessageWithImage()],
-		});
-		const streamSimple = createStreamSimple({
-			entries: [{ full: "gemini-3.8-flash-high", id: "gemini-flash" }],
-			store,
-			driver,
-			roundTrips: rt,
-			engine: "stream-json",
-		});
-		const errors = await collect(streamSimple(model, context, { cwd: process.cwd() } as unknown as SimpleStreamOptions));
-		assert.equal(errors.length, 0);
-		assert.ok(seen.opts);
-		assert.match(seen.opts.prompt, /1 image\(s\) could not be delivered/);
-		assert.equal(seen.opts.prompt.includes("pi-bridge-img-"), false);
-	} finally {
-		if (prevTmp === undefined) delete process.env.TMPDIR;
-		else process.env.TMPDIR = prevTmp;
-	}
 });

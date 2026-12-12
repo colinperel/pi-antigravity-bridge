@@ -38,6 +38,7 @@ export async function preemptParkedTurnForCompaction(
 ): Promise<boolean> {
 	if (!driver.activeHandle || !turnBlockedOnPi(roundTrips)) return false;
 	const log = opts.log;
+	roundTrips.noteBridgeClose(driver.activeHandle.outcome);
 	const closeTimeoutMs = opts.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
 	// Both engines settle the active turn inside close("recycle") and stay
 	// usable for the summarizer's fresh dispatch. The race bounds a hung

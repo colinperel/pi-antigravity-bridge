@@ -16,8 +16,10 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { frameCarriesUsage } from "./events.js";
+import { promptBlocks } from "./prompt-frame.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
+import { ACP_AUTH_REQUIRED } from "../auth-state.js";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
 import { mergeGateGroupIntoAcpHome } from "../approval-hook.js";
 import { removeStagedAgyHome, stageAgyHome } from "./home.js";
@@ -372,27 +374,9 @@ export class AcpConnection {
 		images: Array<{ data: string; mimeType: string }> = [],
 		contextBlock?: { uri: string; text: string },
 	): Promise<{ stopReason: string; usage?: AgyUsage }> {
-		// Block order: images, then the embedded-context resource (pi-side
-		// digest), then the text question last (it refers to everything before
-		// it). Shapes per the ACP v1 content-block schema; embeddedContext is
-		// advertised in promptCapabilities (verified run 5).
-		const blocks: Array<Record<string, unknown>> = [
-			...images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })),
-		];
-		if (contextBlock) {
-			blocks.push({
-				type: "resource",
-				resource: {
-					uri: contextBlock.uri,
-					mimeType: "text/markdown",
-					text: contextBlock.text,
-				},
-			});
-		}
-		blocks.push({ type: "text", text });
 		const result = (await this.request("session/prompt", {
 			sessionId,
-			prompt: blocks,
+			prompt: promptBlocks({ prompt: text, images, contextBlock }),
 		})) as Record<string, unknown> | undefined;
 		const stopReason = result?.stopReason;
 		if (typeof stopReason !== "string") {
@@ -653,9 +637,13 @@ export function translateError(method: string, err: unknown): Error {
 	}
 	if (err instanceof JsonRpcResponseError) {
 		if (err.code === -32000) {
+			// The server also uses this code for stale sessions. Only the
+			// canonical wire message, never data.message, can reject a prompt
+			// as signed out. Keep setup's broader onboarding diagnostics.
+			if (method === "session/prompt" && err.message !== "Authentication required") return err;
 			const detail = typeof err.data === "object" && err.data !== null ? (err.data as { message?: unknown }).message : undefined;
 			const detailText = typeof detail === "string" ? `: ${detail}` : `: ${err.message}`;
-			return new AcpAuthError(`ACP authentication required for ${method}${detailText}. Run agy in your terminal and complete Google sign-in, then restart pi.`);
+			return new AcpAuthError(`${ACP_AUTH_REQUIRED} for ${method}${detailText}. Run agy in your terminal and complete Google sign-in, then restart pi.`);
 		}
 		// Typed protocol errors survive: callers inspect .code for parameter
 		// and capability failures. The method prefix is lost — describe()

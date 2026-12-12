@@ -1,5 +1,4 @@
-// The /agy settings menu (TUI only) and the engine-switch modal it shares
-// with `/agy engine`. The command surface lives in commands.ts.
+// The /agy settings menu (TUI only).
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { DIALOG_OPTIONS, DialogMenu, dialogBlocked, type DialogRow } from "@estebanforge/pi-tui-dialogs";
@@ -13,30 +12,12 @@ import {
 	type AcpConfig,
 	type AgyMode,
 	type BridgeTools,
-	type Engine,
 	type ThinkingTier,
 } from "./config.js";
-import {
-	ENGINE_SETTINGS_ROW_ID,
-	engineSettingsRow,
-	savedEngineMessage,
-	shouldWarnStreamJson,
-	showEnginePicker,
-	showStreamJsonWarning,
-	streamJsonKeptMessage,
-} from "./engine-picker.js";
-
 export type CheckAgySetup = (
 	ctx: { ui: ExtensionUIContext; mode: string },
-	engine: Engine,
 	explicit?: boolean,
 ) => Promise<void>;
-
-export interface SettingsMenuCtx {
-	/** Engine latched at extension load. */
-	engine: Engine;
-	checkAgySetup: CheckAgySetup;
-}
 
 interface PendingConfig {
 	mode?: AgyMode;
@@ -53,18 +34,11 @@ interface PendingConfig {
 	acp?: Partial<AcpConfig>;
 }
 
-/** Interactive settings picker (TUI only). Rows: the runtime config surface
- *  (mode, permissions, model, thinking, bridge, digest, system prompt) plus
- *  the engine row, which resolves the menu on Enter and opens the same
- *  picker modal as /agy engine (self-service binary + auth setup for acp). */
-export async function openSettingsMenu(ui: ExtensionUIContext, ctx: SettingsMenuCtx): Promise<void> {
+export async function openSettingsMenu(ui: ExtensionUIContext): Promise<void> {
 	const config = loadConfig();
 	const pending: PendingConfig = {};
 
 	const rows: DialogRow[] = [
-		// Value-less action row: DialogMenu resolves the menu with this id on
-		// Enter (see runEngineModal below); every other row cycles in place.
-		engineSettingsRow(config.engine),
 		{
 			id: "mode",
 			label: "Execution mode",
@@ -125,7 +99,7 @@ export async function openSettingsMenu(ui: ExtensionUIContext, ctx: SettingsMenu
 			id: "bridge",
 			label: "Bridge tools",
 			description:
-				"Which pi tools the MCP bridge exposes to agy. all (default): every pi tool except the core builtins; pi 1.x builtin MCP and tool_search tools ride the proxied pair on both engines, and on ACP the builtins (read, ls, grep, find, edit, write, bash) are declared directly so long commands ride the poll machinery. mcp: pi-mcp-adapter tools, pi 1.x builtin MCP and tool_search tools + skills. codemode: the codemode tool + info/call pair only (pi's codemode tool must be active, e.g. --tools codemode). none: no pi tools (an active approval gate still runs the listener gate-only).",
+				"Which pi tools the MCP bridge exposes to agy. all (default): every pi tool except the core builtins, plus codemode when pi has it active; pi 1.x builtin MCP and tool_search tools and codemode ride the proxied pair, and the builtins (read, ls, grep, find, edit, write, bash) are declared directly so long commands ride the poll machinery. mcp: pi-mcp-adapter tools, pi 1.x builtin MCP and tool_search tools + skills. codemode: the codemode tool + info/call pair only (pi's codemode tool must be active, e.g. --tools codemode). none: no pi tools (an active approval gate still runs the listener gate-only).",
 			currentValue: config.bridgeTools,
 			values: [...BRIDGE_TOOLS],
 		},
@@ -149,7 +123,7 @@ export async function openSettingsMenu(ui: ExtensionUIContext, ctx: SettingsMenu
 			id: "system-prompt",
 			label: "System prompt",
 			description:
-				"Prepend pi's system prompt (incl. AGENTS.md files) to the first prompt of each new agy conversation.",
+				"Prepend pi's system prompt (incl. AGENTS.md files) to new agy conversations; on ACP, mid-session changes ship as update blocks.",
 			currentValue: config.systemPrompt ? "on" : "off",
 			values: ["on", "off"],
 		},
@@ -171,7 +145,7 @@ export async function openSettingsMenu(ui: ExtensionUIContext, ctx: SettingsMenu
 		},
 	];
 
-	const resolved = await ui.custom<string | undefined>(
+	await ui.custom<string | undefined>(
 		(host, theme, _kb, done) => {
 			const menu = new DialogMenu(
 				host,
@@ -231,18 +205,9 @@ export async function openSettingsMenu(ui: ExtensionUIContext, ctx: SettingsMenu
 		{ ...DIALOG_OPTIONS, blocked: dialogBlocked("Antigravity provider") },
 	);
 
-	if (Object.keys(pending).length === 0) {
-		if (resolved === ENGINE_SETTINGS_ROW_ID) await runEngineModal(ui, ctx);
-		return;
-	}
-
-	// The picker cannot switch engines (command-only: /agy engine), but the
-	// mode row can still produce plan while the engine is acp - either the
-	// session-latched engine or the on-disk one, which the Switch engine row
-	// can change mid-session without a restart. Plan cannot be enforced on
-	// provider turns on either engine; refuse the combination.
+	if (Object.keys(pending).length === 0) return;
 	const nextMode = pending.mode ?? config.mode;
-	if (nextMode === "plan" && (ctx.engine === "acp" || config.engine === "acp")) {
+	if (nextMode === "plan") {
 		ui.notify(
 			"plan cannot be enforced on provider turns (google-antigravity/antigravity-cli#1181); provider plan turns are disabled on ACP too. /agy mode accept-edits.",
 			"warning",
@@ -280,45 +245,4 @@ export async function openSettingsMenu(ui: ExtensionUIContext, ctx: SettingsMenu
 			"error",
 		);
 	}
-
-	if (resolved === ENGINE_SETTINGS_ROW_ID) await runEngineModal(ui, ctx);
-}
-
-/** The engine-pick modal shared by /agy engine (no args) and the settings
- *  picker's engine row: the same explanations as the first-run wizard and the
- *  same semantics: plan blocks acp and restart applies the switch. */
-export async function runEngineModal(ui: ExtensionUIContext, ctx: Pick<SettingsMenuCtx, "checkAgySetup">): Promise<void> {
-	const current = loadConfig().engine;
-	let picked = await showEnginePicker(ui);
-	if (picked === undefined) {
-		ui.notify(`engine unchanged: ${current}.`, "info");
-		return;
-	}
-	if (picked === current) {
-		ui.notify(`engine is already ${current}. Restart applies it if set this session.`, "info");
-		return;
-	}
-	// Consent gate: picking stream-json in the picker resolves only after the
-	// warning; esc lands here as undefined above, so nothing is persisted.
-	if (picked === "stream-json" && shouldWarnStreamJson("stream-json", loadConfig().streamJsonAcknowledged)) {
-		const verdict = await showStreamJsonWarning(ui);
-		if (verdict === undefined) {
-			ui.notify(`engine unchanged: ${current}.`, "info");
-			return;
-		}
-		if (verdict === "keep") {
-			saveConfig({ engine: "stream-json", streamJsonAcknowledged: true });
-			ui.notify(streamJsonKeptMessage(), "warning");
-			ui.notify("Takes effect on the next pi start (or /reload).", "info");
-			return;
-		}
-		picked = "acp";
-	}
-	if (picked === "acp" && loadConfig().mode === "plan") {
-		ui.notify("mode is plan; provider plan turns are disabled on ACP. /agy mode accept-edits first.", "warning");
-		return;
-	}
-	saveConfig({ engine: picked });
-	ui.notify(savedEngineMessage(picked), "info");
-	if (picked === "acp") void ctx.checkAgySetup({ ui, mode: "tui" }, "acp", true);
 }

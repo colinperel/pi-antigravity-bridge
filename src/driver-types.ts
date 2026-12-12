@@ -1,14 +1,4 @@
-// Engine-agnostic turn-driver contract.
-//
-// Both turn engines (stream-json driver in `driver.ts`, ACP driver in
-// `acp/driver.ts`) implement `TurnDriver`, and everything above them — the
-// provider's stream loop, the G9 round-trip store, the extension wiring —
-// depends on this interface only. Types live here so the stream module can be
-// deleted (phase 4) without breaking imports.
-//
-// The ACP driver implements the same surface with protocol-native mechanics:
-// no process recycle on profile drift, notification cancel with teardown
-// fallback, and `session/load` resume. See docs/ACP-ADOPTION-PLAN.md section 9.
+// ACP driver, provider and tool bridge turn contract.
 
 export type DriverState = "idle" | "starting" | "ready" | "running" | "dead";
 
@@ -18,34 +8,24 @@ export interface DriverProfile {
 	effort?: string;
 	mode: string;
 	skipPermissions: boolean;
-	/** Custom agy agent (stream-json `--agent`). ACP has no agent slot in the
-	 *  per-turn agent selection and ignores it; the /agy agent command refuses to set
-	 *  one while the ACP engine is active. */
-	agent?: string;
+
 }
 
 export interface DriverTurnRequest extends DriverProfile {
-	/** Existing conversation/session to resume. Stream-json: agy conversation id via
-	 *  `--conversation`. ACP: sessionId via `session/load` (falls back to
-	 *  `session/new` when the server no longer knows it). */
+	/** One-shot helper callers cannot execute Pi tool calls or resume a park. */
+	noToolParks?: boolean;
+	/** Existing ACP session to load. */
 	conversationId?: string | null;
 	prompt: string;
-	/** Image blocks riding with the prompt. ACP forwards them as typed
-	 *  content blocks (probe 2026-09-03: 64x64 two-tone PNG answered
-	 *  correctly); on stream-json the provider stages them to files, so the
-	 *  driver itself ignores this field. */
+	/** Native image content blocks. */
 	images?: Array<{ data: string; mimeType: string }>;
-	/** ACP only: pi-side context delivered as a native `embeddedContext`
-	 *  resource block instead of inline prompt text (G1 on ACP). Stream-json
-	 *  embeds the digest in the prompt string and ignores this. */
+	/** Pi context delivered as a separate embedded resource. */
 	contextBlock?: { uri: string; text: string };
 	/** Fresh-session variant for the ACP load-failure path (issue #25): when
 	 *  session/load fails and the driver falls back to a new session, it
 	 *  swaps prompt/contextBlock for this, so the fresh conversation still
 	 *  receives the system prompt and the full bound:false digest instead of
-	 *  answering blind. The provider prebuilds it for bound turns; the
-	 *  stream-json driver ignores it (the CLI drops stale ids silently and
-	 *  the swap point is undetectable). */
+	 *  answering blind. */
 	fallback?: { prompt: string; contextBlock?: { uri: string; text: string } };
 	/** History-sync lifecycle hooks (ACP only; optional). onSessionBound
 	 *  fires after the session is established (new, loaded, reused, or the
@@ -84,10 +64,8 @@ export type AgyUsage = {
 
 export type DriverActivity =
 	| { type: "text"; delta: string }
-	/** Stream-json emits a token count only; ACP carries the actual thought text in
-	 *  `delta`. The provider renders whichever is present. */
 	| { type: "thought"; tokens?: number; delta?: string }
-	| { type: "tool_start"; stepId?: number; name: string; args: Record<string, unknown>; mcpServer?: string; /** ACP only: the protocol toolCallId (stream-json carries numeric stepId instead). */ toolCallId?: string }
+	| { type: "tool_start"; stepId?: number; name: string; args: Record<string, unknown>; mcpServer?: string; toolCallId?: string }
 	| {
 			type: "tool_done";
 			stepId?: number;
@@ -98,9 +76,7 @@ export type DriverActivity =
 			toolCallId?: string;
 			output?: string;
 			durationSeconds?: number;
-			/** ACP only: the server's native edit diff from `tool_call`
-			 *  content[] ({type:"diff", path, oldText?, newText}). Stream-json never
-			 *  sets it; the provider renders it without any git subprocess. */
+			/** Native edit diff from the ACP tool call. */
 			diff?: { path: string; oldText?: string; newText: string };
 	  }
 	| { type: "tool_error"; stepId?: number; name: string; message: string; mcpServer?: string; toolCallId?: string }
@@ -118,30 +94,16 @@ export interface TurnOutcome {
 	usage?: AgyUsage;
 	finished: boolean;
 	aborted: boolean;
-	/** The model demonstrably produced output this turn: an agent_response
-	 *  or tool step was observed, or the settled response/usage is non-empty.
-	 *  Stream-json sets it on every outcome; ACP leaves it undefined.
-	 *  false + status OK is agy's silent over-cap drop signature (issue #2:
-	 *  prompts past ~25KB are discarded with SUCCESS, no error). */
-	modelOutputSeen?: boolean;
-	/** Stream-json only: a result frame arrived for this turn. Undefined on
-	 *  ACP. A deadline kill or process exit before the result frame means the
-	 *  turn never committed. */
-	sawResult?: boolean;
-	/** Stream-json only: the turn ended via the overall/inactivity deadline
-	 *  guard (not a user abort, not a process crash). With sawResult false on
-	 *  a resumed conversation this marks the conversation as poisoned. */
-	deadline?: "timeout" | "stall";
-	/** ACP provenance, populated in #settle from the turn flags (??=) so
-	 *  every path - failTurn, connection exit, abort - carries them. The
-	 *  weaker meaning is documented: attempted = the driver invoked the
-	 *  prompt call, not that the transport wrote it. Stream-json leaves
-	 *  both undefined (nothing consumes them there). */
+	/** An attempted submission is not proof of receipt. */
 	promptAttempted?: boolean;
+	/** ACP returned a PromptResponse or a definitive pre-execution rejection. */
 	promptTerminal?: boolean;
+	/** The RPC was sent, but ACP explicitly declined it before work began. */
+	promptRejected?: boolean;
 }
 
 export interface TurnHandle {
+	readonly noToolParks?: boolean;
 	id: string;
 	/** Resolves when the turn settles (result event, exit, abort, recycle). */
 	outcome: Promise<TurnOutcome>;
@@ -164,7 +126,7 @@ export interface DriverSnapshot {
 		recycleReasons: Record<string, number>;
 	};
 	lifecycle: string[];
-	/** Present on ACP snapshots; absent on stream-json. */
+
 	engine?: "acp";
 	acp?: {
 		sessionId?: string;
@@ -186,8 +148,7 @@ export interface DriverSnapshot {
 	};
 }
 
-/** The engine contract. Everything above the driver depends on this interface
- *  only; `StreamDriver` and `AcpDriver` both implement it. */
+/** Provider-facing contract of the official ACP driver. */
 export interface TurnDriver {
 	readonly state: DriverState;
 	readonly activeHandle: TurnHandle | null;

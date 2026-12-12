@@ -9,7 +9,7 @@ import { afterEach, test, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import factory from "../extensions/index.js";
 import { AcpDriver } from "../src/acp/driver.js";
-import { bridgeServerName, mcpConfigPath, type BridgeServerEntry } from "../src/mcp-registration.js";
+import type { BridgeServerEntry } from "../src/mcp-registration.js";
 import { CATALOG_SCOPE_HEADER, startMcpServer, TOKEN_HEADER } from "../src/mcp-server.js";
 import { bridgeRealm } from "../src/runtime.js";
 import {
@@ -271,7 +271,7 @@ test("skills handler: loaded eligibility bounds manual-to-public edits until rel
 	fs.mkdirSync(skillsDir, { recursive: true });
 	fs.writeFileSync(
 		path.join(agentDir, "antigravity-bridge", "config.json"),
-		JSON.stringify({ engine: "stream-json", bridgeTools: "all", approvals: { gateMode: "off" } }),
+		JSON.stringify({ engine: "acp", bridgeTools: "all", approvals: { gateMode: "off" } }),
 	);
 	const agy = path.join(dir, "agy");
 	fs.writeFileSync(agy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -332,7 +332,7 @@ test("skills handler: loaded eligibility bounds manual-to-public edits until rel
 	try {
 		const realm = bridgeRealm();
 		const origJoin = realm.join.bind(realm);
-		let routeToken: string | undefined;
+		let entry: BridgeServerEntry | undefined;
 		vi.spyOn(realm, "join").mockImplementation((port) => {
 			const session = origJoin(port);
 			const origAttach = session.attachBridge.bind(session);
@@ -340,7 +340,13 @@ test("skills handler: loaded eligibility bounds manual-to-public edits until rel
 				...session,
 				attachBridge: async (...args) => {
 					const r = await origAttach(...args);
-					if (r.ok && r.handle) routeToken = r.handle.token;
+					if (r.ok && r.handle) {
+						entry = {
+							disabled: false,
+							serverUrl: `http://127.0.0.1:${r.handle.port}/mcp`,
+							headers: { [TOKEN_HEADER]: r.handle.token },
+						};
+					}
 					return r;
 				},
 			};
@@ -369,23 +375,16 @@ test("skills handler: loaded eligibility bounds manual-to-public edits until rel
 			"session_start must not read skill files before before_agent_start",
 		);
 
-		const mcpCfg = JSON.parse(fs.readFileSync(mcpConfigPath(home), "utf8")) as {
-			mcpServers: Record<string, BridgeServerEntry>;
-		};
-		const rawEntry = mcpCfg.mcpServers[bridgeServerName(process.pid)];
-		assert.ok(rawEntry && routeToken, "bridge MCP entry and session route token must be registered");
-		const entry: BridgeServerEntry = {
-			...rawEntry,
-			headers: { ...rawEntry.headers, [TOKEN_HEADER]: routeToken },
-		};
+		assert.ok(entry, "the session must attach its own bridge route");
+		const route = entry;
 
 		const listedSkillNames = async (): Promise<string[]> => {
-			const listed = await mcpPost(entry, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+			const listed = await mcpPost(route, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
 			const tool = listed.result?.tools?.find((t) => t.name === ACTIVATE_SKILL_TOOL_NAME);
 			return tool?.inputSchema?.properties?.name?.enum ?? [];
 		};
 		const activate = (name: string) =>
-			mcpPost(entry, {
+			mcpPost(route, {
 				jsonrpc: "2.0",
 				id: 2,
 				method: "tools/call",

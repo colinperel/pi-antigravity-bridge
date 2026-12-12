@@ -2,7 +2,7 @@
 // verdicts (gate detection follows each session's workspace). Each session's
 // hook delivery must stay its own: an ungated sibling starting later must not
 // remove a gated session's hooks, and one starting earlier must not inherit
-// them. Checked on the stream-json spawn argv after both sessions started.
+// them. Inspect the staged ACP home at spawn, before its cleanup.
 
 import { test } from "vitest";
 import assert from "node:assert/strict";
@@ -41,6 +41,7 @@ function nooped<T extends object>(base: T): T {
 interface Session {
 	id: string;
 	streamSimple: BridgeStreamSimple;
+	summarySignal: (name: "session_before_tree" | "session_before_compact") => Promise<AbortSignal>;
 	shutdown: () => Promise<void>;
 }
 
@@ -72,14 +73,20 @@ async function startSession(id: string, cwd: string): Promise<Session> {
 	return {
 		id,
 		streamSimple,
+		summarySignal: async (name) => {
+			const { signal } = new AbortController();
+			const preparation = { fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
+			for (const h of handlers[name] ?? []) await h({ signal, preparation, branchEntries: [] }, ctx);
+			return signal;
+		},
 		shutdown: async () => {
 			for (const h of handlers["session_shutdown"] ?? []) await h({ reason: "quit" }, ctx);
 		},
 	};
 }
 
-/** The argv of the stream-json spawn of one provider turn. */
-async function turnArgv(session: Session, argvDir: string): Promise<string[]> {
+/** The fake ACP process reports only whether it received the gate. */
+async function turnHasGate(session: Session, argvDir: string, signal?: AbortSignal): Promise<boolean> {
 	fs.rmSync(argvDir, { recursive: true, force: true });
 	fs.mkdirSync(argvDir);
 	const stream = session.streamSimple(
@@ -88,32 +95,16 @@ async function turnArgv(session: Session, argvDir: string): Promise<string[]> {
 			systemPrompt: undefined,
 			messages: [{ role: "user", content: "gate probe", timestamp: Date.now() }],
 		}),
-		{ sessionId: session.id } as never,
+		signal ? { sessionId: "generated-summary-id", signal } : { sessionId: session.id },
 	);
 	for await (const _ of stream) {
 		/* drain: the stub agy exits, failing the turn */
 	}
-	const spawns = fs
-		.readdirSync(argvDir)
-		.map((f) => fs.readFileSync(path.join(argvDir, f), "utf8").split("\n").filter(Boolean))
-		.filter((argv) => argv.includes("--input-format"));
-	assert.equal(spawns.length, 1, "the turn must spawn the stream-json agy once");
-	return spawns[0];
+	const reports = fs.readdirSync(argvDir).map(f => fs.readFileSync(path.join(argvDir, f), "utf8"));
+	assert.equal(reports.length, 1, "the turn must spawn agy acp once");
+	return reports[0] === "gated";
 }
 
-/** --add-dir values that carry this process's staged gate group. */
-function gateAddDirs(argv: string[]): string[] {
-	return argv
-		.filter((_, i) => i > 0 && argv[i - 1] === "--add-dir")
-		.filter((dir) => {
-			try {
-				const hooks = JSON.parse(fs.readFileSync(path.join(dir, ".agents", "hooks.json"), "utf8")) as object;
-				return gateGroupKey() in hooks;
-			} catch {
-				return false;
-			}
-		});
-}
 
 for (const order of ["gated first", "ungated first"] as const) {
 	test(`two sessions, ${order}: only the gated session's spawn carries the gate`, { timeout: 30000 }, async () => {
@@ -131,12 +122,21 @@ for (const order of ["gated first", "ungated first"] as const) {
 		fs.writeFileSync(path.join(gated, ".pi", "agent", "pi-permissions.jsonc"), "{}");
 		fs.writeFileSync(
 			path.join(agentDir, "antigravity-bridge", "config.json"),
-			JSON.stringify({ engine: "stream-json", approvals: { gateMode: "auto", mode: "allow" } }),
+			JSON.stringify({ engine: "acp", approvals: { gateMode: "auto", mode: "allow" } }),
 		);
 		const agy = path.join(dir, "agy");
 		fs.writeFileSync(
 			agy,
-			'#!/bin/sh\nif [ -n "$AGY_ARGV_DIR" ] && [ -d "$AGY_ARGV_DIR" ]; then printf \'%s\\n\' "$@" > "$AGY_ARGV_DIR/argv.$$"; fi\nexit 1\n',
+			`#!${process.execPath}
+const fs = require("node:fs");
+if (process.argv[2] !== "acp") process.exit(1);
+const i = process.argv.indexOf("--gemini-dir");
+if (i < 0) process.exit(1);
+const file = process.argv[i + 1] + "/config/hooks.json";
+const gated = fs.existsSync(file) && Object.hasOwn(JSON.parse(fs.readFileSync(file, "utf8")), ${JSON.stringify(gateGroupKey())});
+fs.writeFileSync(process.env.AGY_ARGV_DIR + "/" + process.pid, gated ? "gated" : "plain");
+process.exit(1);
+`,
 			{ mode: 0o755 },
 		);
 		const prevEnvs = ENV_KEYS.map((k) => [k, process.env[k]] as const);
@@ -155,8 +155,13 @@ for (const order of ["gated first", "ungated first"] as const) {
 					: [["sess-plain", ungated], ["sess-gated", gated]];
 			for (const [id, cwd] of specs) sessions.push(await startSession(id, cwd));
 			const byId = (id: string) => sessions.find((s) => s.id === id)!;
-			assert.equal(gateAddDirs(await turnArgv(byId("sess-gated"), argvDir)).length, 1, "the gated session's spawn must load its gate");
-			assert.equal(gateAddDirs(await turnArgv(byId("sess-plain"), argvDir)).length, 0, "the ungated session's spawn must not load a gate");
+			assert.equal(await turnHasGate(byId("sess-gated"), argvDir), true);
+			assert.equal(await turnHasGate(byId("sess-plain"), argvDir), false);
+			// Both helpers receive throwaway IDs. Each must use its own project's gate.
+			const tree = await byId("sess-gated").summarySignal("session_before_tree");
+			const compact = await byId("sess-plain").summarySignal("session_before_compact");
+			assert.equal(await turnHasGate(byId("sess-plain"), argvDir, tree), true);
+			assert.equal(await turnHasGate(byId("sess-gated"), argvDir, compact), false);
 		} finally {
 			for (const s of sessions.reverse()) await s.shutdown();
 			process.chdir(prevCwd);

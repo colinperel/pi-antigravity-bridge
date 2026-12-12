@@ -60,10 +60,9 @@ async function runTurn(driver: TurnDriver, arms: Array<{ conversationId: string;
 	const deps: DriverDeps = {
 		driver,
 		roundTrips: new ToolRoundTrips(driver),
-		engine: "acp",
 		onNativeBackground: (info) => arms.push(info),
 	};
-	const streamSimple = createStreamSimple({ entries: [{ id: model.id, full: model.id }], store: new SessionStore(tmpStorePath()), driver, roundTrips: deps.roundTrips, engine: "acp", onNativeBackground: deps.onNativeBackground });
+	const streamSimple = createStreamSimple({ entries: [{ id: model.id, full: model.id }], store: new SessionStore(tmpStorePath()), driver, roundTrips: deps.roundTrips, onNativeBackground: deps.onNativeBackground });
 	const stream = streamSimple(model, contextWith("go"), { cwd: process.cwd() } as never);
 	for await (const ev of stream) void ev;
 	await new Promise((r) => setTimeout(r, 0));

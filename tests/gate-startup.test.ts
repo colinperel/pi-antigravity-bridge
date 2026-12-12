@@ -19,7 +19,33 @@ async function runBash(tool: AnyToolDefinition, command: string): Promise<string
 	return result.content.map((c: { type: string; text?: string }) => (c.type === "text" ? c.text : "")).join("");
 }
 
-const gateOn = { engine: "stream-json", approvals: { gateMode: "shadow", mode: "allow" } };
+const gateOn = { engine: "acp", approvals: { gateMode: "shadow", mode: "allow" } };
+
+for (const source of ["file", "environment", "pre-engine config"]) {
+	test(`retired provider: ${source} stops before submission and leaves delegation available`, async () => {
+		const session = await startSession({
+			...(source === "pre-engine config" ? {} : { engine: source === "file" ? "stream-json" : "acp" }),
+			askTool: true,
+			bridgeTools: "none",
+		}, {});
+		try {
+			if (source === "environment") process.env.AGY_ENGINE = "stream-json";
+			assert.ok(session.tools.has("AskAntigravity"));
+			assert.ok(session.providerDef?.streamSimple);
+			const stream = session.providerDef.streamSimple({ ...probeModel }, normalizeContext({
+				systemPrompt: undefined,
+				messages: [{ role: "user", content: "must not run", timestamp: Date.now() }],
+			}));
+			const events = [];
+			for await (const event of stream) events.push(event);
+			const last = events.at(-1);
+			assert.equal(last?.type, "error");
+			if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /Unset AGY_ENGINE.*\/agy engine acp/);
+		} finally {
+			await session.shutdown();
+		}
+	});
+}
 
 test("gate startup: shadow bash keeps pi's shellCommandPrefix", { timeout: 30000 }, async () => {
 	const session = await startSession(gateOn, { shellCommandPrefix: "export AGY_GATE_PROBE=prefixed" });
@@ -76,7 +102,7 @@ test("gate startup: bridgeTools none still stages a forced gate", { timeout: 300
 
 test("gate startup: bridgeTools none with the gate off registers no shadows", { timeout: 30000 }, async () => {
 	const session = await startSession(
-		{ engine: "stream-json", bridgeTools: "none", approvals: { gateMode: "off" } },
+		{ engine: "acp", bridgeTools: "none", approvals: { gateMode: "off" } },
 		{},
 	);
 	try {
@@ -120,14 +146,12 @@ test("gate startup: bridgeTools none never registers the listener globally", { t
 	}
 });
 
-test("gate startup: normal bridge tools register the listener globally", { timeout: 30000 }, async () => {
-	// Guard for the none skip: with tools exposed the global per-pid entry
-	// is still written so global-config-only agy builds find the bridge.
+test("gate startup: ACP never registers normal bridge tools globally", { timeout: 30000 }, async () => {
 	const session = await startSession(gateOn, {});
 	try {
 		assert.ok(
-			globalBridgeEntry(session.home).includes(`pi-bridge-${process.pid}`),
-			"normal bridge tools must keep the global pi-bridge entry",
+			!globalBridgeEntry(session.home).includes(`pi-bridge-${process.pid}`),
+			"ACP must keep the listener session-local",
 		);
 	} finally {
 		await session.shutdown();
