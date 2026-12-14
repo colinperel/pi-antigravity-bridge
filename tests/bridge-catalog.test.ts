@@ -130,6 +130,28 @@ describe("hybrid partition and proxy helpers", () => {
 		expect(parseBridgeCallRequest({ name: "git_commit", arguments_json: "1" }, authorized).ok).toBe(false);
 	});
 
+	it("rejects tool arguments sent outside arguments_json instead of dispatching an empty call", () => {
+		const authorized = [{ name: "suba_ask" }];
+
+		const siblings = parseBridgeCallRequest({ name: "suba_ask", message: "report" }, authorized);
+		expect(siblings.ok).toBe(false);
+		if (!siblings.ok) {
+			expect(siblings.error).toContain("arguments_json");
+			expect(siblings.error).toContain("message");
+			expect(siblings.error).not.toContain("report");
+		}
+
+		const nested = parseBridgeCallRequest({ name: "suba_ask", arguments: { message: "report" } }, authorized);
+		expect(nested.ok).toBe(false);
+
+		const emptyJson = parseBridgeCallRequest({ name: "suba_ask", arguments_json: "", message: "report" }, authorized);
+		expect(emptyJson.ok).toBe(false);
+
+		expect(
+			parseBridgeCallRequest({ name: "suba_ask", arguments_json: '{"message":"report"}' }, authorized),
+		).toEqual({ ok: true, name: "suba_ask", args: { message: "report" } });
+	});
+
 	it("handles formatBridgeToolInfo edge cases, wildcard listing, and per-call cap", () => {
 		const tools = Array.from({ length: 25 }, (_, i) => ({
 			name: `ext_tool_${i}`,

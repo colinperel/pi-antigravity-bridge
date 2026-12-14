@@ -220,6 +220,16 @@ export function parseBridgeCallRequest(
 	}
 	const rawJson = raw.arguments_json;
 	if (rawJson === undefined || rawJson === null || rawJson === "") {
+		// Arguments sent beside `name` would otherwise be dropped and the tool
+		// called with {}, which fails pi-side with an error that never mentions
+		// arguments_json. Name the keys only: values may be large or sensitive.
+		const misplaced = Object.keys(raw).filter((key) => key !== "name" && key !== "arguments_json");
+		if (misplaced.length > 0) {
+			return {
+				ok: false,
+				error: `Error: ${CALL_TOOL_NAME} accepts only name and arguments_json; received ${misplaced.join(", ")}. Pass the arguments for ${name} as a stringified JSON object in arguments_json.`,
+			};
+		}
 		return { ok: true, name, args: {} };
 	}
 	if (typeof rawJson === "object" && !Array.isArray(rawJson)) {
